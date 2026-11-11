@@ -1,0 +1,70 @@
+using System;
+using System.Collections.Generic;
+
+namespace Sync2.Core.Models
+{
+    /// <summary>Totals over the authorized actions of a plan (what will happen if the user presses Synchronize).</summary>
+    public sealed class PlanSummary
+    {
+        public int CopyToRight { get; internal set; }
+        public int CopyToLeft { get; internal set; }
+        public int DeleteLeft { get; internal set; }
+        public int DeleteRight { get; internal set; }
+
+        /// <summary>Total bytes that will be copied (both directions).</summary>
+        public long BytesToCopy { get; internal set; }
+
+        /// <summary>Conflicts the user has not resolved (still unauthorized).</summary>
+        public int UnresolvedConflicts { get; internal set; }
+    }
+
+    /// <summary>
+    /// The reviewable list of actions. Contains every non-equal item, including ones that will not be
+    /// touched (type None), so the grid can show all differences.
+    /// </summary>
+    public sealed class SyncPlan
+    {
+        public SyncPlan(SyncMode mode, IReadOnlyList<SyncAction> actions)
+        {
+            if (actions == null) throw new ArgumentNullException(nameof(actions));
+            Mode = mode;
+            Actions = actions;
+        }
+
+        public SyncMode Mode { get; }
+
+        public IReadOnlyList<SyncAction> Actions { get; }
+
+        public PlanSummary GetSummary()
+        {
+            PlanSummary summary = new PlanSummary();
+            foreach (SyncAction action in Actions)
+            {
+                if (action.IsConflict && !action.Authorized)
+                    summary.UnresolvedConflicts++;
+
+                if (!action.Authorized)
+                    continue;
+
+                switch (action.Type)
+                {
+                    case SyncActionType.CopyLeftToRight:
+                        summary.CopyToRight++;
+                        summary.BytesToCopy += action.BytesToCopy;
+                        break;
+                    case SyncActionType.CopyRightToLeft:
+                        summary.CopyToLeft++;
+                        summary.BytesToCopy += action.BytesToCopy;
+                        break;
+                    case SyncActionType.DeleteLeft:
+                        summary.DeleteLeft++;
+                        break;
+                    case SyncActionType.DeleteRight:
+                        summary.DeleteRight++;
+                        break;
+                }
+            }
+            return summary;
+        }
+    }
+}
