@@ -14,6 +14,9 @@ namespace Sync2.Core.Scanning
     /// </summary>
     public sealed class FolderScanner
     {
+        /// <summary>Extension of the temporary files the executor writes before renaming; never scanned.</summary>
+        public const string TempFileExtension = ".sync2tmp";
+
         private readonly ScanOptions _options;
         private readonly GlobFilter _filter;
         private readonly List<string> _excludedFullPaths;
@@ -145,6 +148,8 @@ namespace Sync2.Core.Scanning
             }
             else
             {
+                if (relativePath.EndsWith(TempFileExtension, StringComparison.OrdinalIgnoreCase))
+                    return;
                 if (!_filter.IsFileIncluded(relativePath))
                     return;
 

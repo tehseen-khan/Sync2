@@ -85,6 +85,17 @@ namespace Sync2.Core.Tests
         }
 
         [Test]
+        public void Scan_IgnoresSync2TempFiles()
+        {
+            Write("keep.txt", "1");
+            Write("half.txt" + FolderScanner.TempFileExtension, "1");
+
+            ScanResult result = Scan(new ScanOptions());
+
+            Assert.That(result.Entries.Keys, Is.EquivalentTo(new[] { "keep.txt" }));
+        }
+
+        [Test]
         public void Scan_MissingRoot_Throws()
         {
             FolderScanner scanner = new FolderScanner(new ScanOptions());
