@@ -1,0 +1,256 @@
+using System;
+using System.Drawing;
+using System.Windows.Forms;
+using Sync2.Core.Comparison;
+using Sync2.Core.Models;
+using Sync2.Core.Profiles;
+
+namespace Sync2.App
+{
+    /// <summary>Dialog to create or edit a <see cref="SyncProfile"/>. Works on a copy; OK validates before closing.</summary>
+    public sealed class ProfileEditorForm : Form
+    {
+        private readonly SyncProfile _original;
+
+        private readonly TextBox _name = new TextBox();
+        private TextBox _left;
+        private TextBox _right;
+        private TextBox _backupRoot;
+        private readonly ComboBox _mode = new ComboBox();
+        private readonly ComboBox _method = new ComboBox();
+        private readonly NumericUpDown _tolerance = new NumericUpDown();
+        private readonly CheckBox _ignoreHour = new CheckBox();
+        private readonly CheckBox _skipLinks = new CheckBox();
+        private readonly TextBox _include = new TextBox();
+        private readonly TextBox _exclude = new TextBox();
+        private readonly CheckBox _backupEnabled = new CheckBox();
+        private readonly NumericUpDown _maxVersions = new NumericUpDown();
+        private readonly NumericUpDown _maxAge = new NumericUpDown();
+        private readonly Button _ok = new Button();
+        private readonly Button _cancel = new Button();
+        private readonly TableLayoutPanel _table = new TableLayoutPanel();
+
+        public ProfileEditorForm(SyncProfile profile)
+        {
+            _original = profile.Clone();
+            Profile = profile.Clone();
+
+            Text = "Sync profile";
+            AutoScaleMode = AutoScaleMode.Font;
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ClientSize = new Size(720, 650);
+
+            BuildLayout();
+            LoadFromProfile(_original);
+        }
+
+        /// <summary>The edited profile (valid after the dialog returned OK).</summary>
+        public SyncProfile Profile { get; private set; }
+
+        private void BuildLayout()
+        {
+            _table.Dock = DockStyle.Fill;
+            _table.ColumnCount = 2;
+            _table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 210));
+            _table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            _table.Padding = new Padding(10);
+            _table.AutoScroll = true;
+
+            _name.Dock = DockStyle.Fill;
+            AddRow("Profile name", _name);
+            AddRow("Left folder", CreatePathRow(out _left));
+            AddRow("Right folder", CreatePathRow(out _right));
+
+            _mode.DropDownStyle = ComboBoxStyle.DropDownList;
+            _mode.Items.AddRange(new object[]
+            {
+                "Mirror - left is master, right is made identical (incl. deletions)",
+                "Update - copy new/newer files left to right, never delete",
+                "Two-way - propagate changes and deletions both ways"
+            });
+            _mode.Dock = DockStyle.Fill;
+            AddRow("Synchronization mode", _mode);
+
+            _method.DropDownStyle = ComboBoxStyle.DropDownList;
+            _method.Items.AddRange(new object[] { "File time and size (fast)", "File content (slow on networks)" });
+            _method.Dock = DockStyle.Fill;
+            AddRow("Compare by", _method);
+
+            _tolerance.Minimum = 0;
+            _tolerance.Maximum = 3600;
+            AddRow("Time tolerance (seconds)", _tolerance);
+
+            _ignoreHour.Text = "Treat a 1-hour difference as equal (daylight saving on FAT/NAS)";
+            _ignoreHour.AutoSize = true;
+            AddRow(string.Empty, _ignoreHour);
+
+            _skipLinks.Text = "Skip junctions and symbolic links";
+            _skipLinks.AutoSize = true;
+            AddRow(string.Empty, _skipLinks);
+
+            ConfigureMultiline(_include);
+            AddRow("Include only (e.g. *.xlsx; docs\\)", _include);
+            ConfigureMultiline(_exclude);
+            AddRow("Exclude (e.g. *.tmp; ~$*; obj\\)", _exclude);
+
+            _backupEnabled.Text = "Back up overwritten and deleted files (otherwise they are removed permanently)";
+            _backupEnabled.AutoSize = true;
+            _backupEnabled.CheckedChanged += (s, e) => UpdateBackupControls();
+            AddRow(string.Empty, _backupEnabled);
+
+            AddRow("Backup folder", CreatePathRow(out _backupRoot));
+
+            _maxVersions.Minimum = 0;
+            _maxVersions.Maximum = 1000;
+            AddRow("Keep at most N versions per file (0 = all)", _maxVersions);
+
+            _maxAge.Minimum = 0;
+            _maxAge.Maximum = 36500;
+            AddRow("Delete backups older than N days (0 = never)", _maxAge);
+
+            FlowLayoutPanel buttons = new FlowLayoutPanel();
+            buttons.Dock = DockStyle.Bottom;
+            buttons.FlowDirection = FlowDirection.RightToLeft;
+            buttons.Height = 46;
+            buttons.Padding = new Padding(10, 8, 10, 8);
+
+            _cancel.Text = "Cancel";
+            _cancel.DialogResult = DialogResult.Cancel;
+            _cancel.Width = 90;
+            _ok.Text = "OK";
+            _ok.Width = 90;
+            _ok.Click += OnOkClick;
+            buttons.Controls.Add(_cancel);
+            buttons.Controls.Add(_ok);
+
+            Controls.Add(_table);
+            Controls.Add(buttons);
+            AcceptButton = _ok;
+            CancelButton = _cancel;
+        }
+
+        private static void ConfigureMultiline(TextBox box)
+        {
+            box.Multiline = true;
+            box.ScrollBars = ScrollBars.Vertical;
+            box.Height = 56;
+            box.Dock = DockStyle.Fill;
+        }
+
+        private void AddRow(string label, Control control)
+        {
+            int row = _table.RowCount;
+            _table.RowCount = row + 1;
+            _table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            Label text = new Label();
+            text.Text = label;
+            text.AutoSize = true;
+            text.Anchor = AnchorStyles.Left;
+            text.Margin = new Padding(3, 8, 3, 3);
+
+            control.Margin = new Padding(3, 4, 3, 4);
+            _table.Controls.Add(text, 0, row);
+            _table.Controls.Add(control, 1, row);
+        }
+
+        private Control CreatePathRow(out TextBox box)
+        {
+            TextBox textBox = new TextBox();
+            textBox.Dock = DockStyle.Fill;
+            box = textBox;
+
+            Button browse = new Button();
+            browse.Text = "Browse...";
+            browse.Dock = DockStyle.Right;
+            browse.Width = 84;
+            browse.Click += (s, e) => Browse(textBox);
+
+            Panel panel = new Panel();
+            panel.Dock = DockStyle.Fill;
+            panel.Height = 26;
+            panel.Controls.Add(textBox);
+            panel.Controls.Add(browse);
+            return panel;
+        }
+
+        private void Browse(TextBox target)
+        {
+            using (FolderBrowserDialog dialog = new FolderBrowserDialog())
+            {
+                dialog.Description = "Select a folder (UNC paths such as \\\\server\\share can also be typed in).";
+                if (!string.IsNullOrWhiteSpace(target.Text) && System.IO.Directory.Exists(target.Text))
+                    dialog.SelectedPath = target.Text;
+
+                if (dialog.ShowDialog(this) == DialogResult.OK)
+                    target.Text = dialog.SelectedPath;
+            }
+        }
+
+        private void UpdateBackupControls()
+        {
+            bool enabled = _backupEnabled.Checked;
+            _backupRoot.Enabled = enabled;
+            _backupRoot.Parent.Enabled = enabled;
+            _maxVersions.Enabled = enabled;
+            _maxAge.Enabled = enabled;
+        }
+
+        private void LoadFromProfile(SyncProfile p)
+        {
+            _name.Text = p.Name;
+            _left.Text = p.LeftPath;
+            _right.Text = p.RightPath;
+            _mode.SelectedIndex = (int)p.Mode;
+            _method.SelectedIndex = (int)p.CompareMethod;
+            _tolerance.Value = Math.Max(_tolerance.Minimum, Math.Min(_tolerance.Maximum, p.TimeToleranceSeconds));
+            _ignoreHour.Checked = p.IgnoreOneHourShift;
+            _skipLinks.Checked = p.SkipReparsePoints;
+            _include.Text = p.IncludePatterns;
+            _exclude.Text = p.ExcludePatterns;
+            _backupEnabled.Checked = p.BackupEnabled;
+            _backupRoot.Text = p.BackupRoot;
+            _maxVersions.Value = Math.Max(_maxVersions.Minimum, Math.Min(_maxVersions.Maximum, p.BackupMaxVersions));
+            _maxAge.Value = Math.Max(_maxAge.Minimum, Math.Min(_maxAge.Maximum, p.BackupMaxAgeDays));
+            UpdateBackupControls();
+        }
+
+        private SyncProfile ReadProfile()
+        {
+            SyncProfile p = _original.Clone();
+            p.Name = _name.Text.Trim();
+            p.LeftPath = _left.Text.Trim();
+            p.RightPath = _right.Text.Trim();
+            p.Mode = (SyncMode)_mode.SelectedIndex;
+            p.CompareMethod = (CompareMethod)_method.SelectedIndex;
+            p.TimeToleranceSeconds = (int)_tolerance.Value;
+            p.IgnoreOneHourShift = _ignoreHour.Checked;
+            p.SkipReparsePoints = _skipLinks.Checked;
+            p.IncludePatterns = _include.Text.Trim();
+            p.ExcludePatterns = _exclude.Text.Trim();
+            p.BackupEnabled = _backupEnabled.Checked;
+            p.BackupRoot = _backupRoot.Text.Trim();
+            p.BackupMaxVersions = (int)_maxVersions.Value;
+            p.BackupMaxAgeDays = (int)_maxAge.Value;
+            return p;
+        }
+
+        private void OnOkClick(object sender, EventArgs e)
+        {
+            SyncProfile candidate = ReadProfile();
+            System.Collections.Generic.IList<string> problems = candidate.Validate();
+            if (problems.Count > 0)
+            {
+                MessageBox.Show(this, string.Join(Environment.NewLine, problems), "Please fix the profile",
+                                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            Profile = candidate;
+            DialogResult = DialogResult.OK;
+        }
+    }
+}

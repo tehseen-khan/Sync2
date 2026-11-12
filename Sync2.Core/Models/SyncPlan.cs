@@ -14,6 +14,9 @@ namespace Sync2.Core.Models
         /// <summary>Total bytes that will be copied (both directions).</summary>
         public long BytesToCopy { get; internal set; }
 
+        /// <summary>Authorized copies that replace an existing file or folder on the destination.</summary>
+        public int Overwrites { get; internal set; }
+
         /// <summary>Conflicts the user has not resolved (still unauthorized).</summary>
         public int UnresolvedConflicts { get; internal set; }
     }
@@ -51,10 +54,14 @@ namespace Sync2.Core.Models
                     case SyncActionType.CopyLeftToRight:
                         summary.CopyToRight++;
                         summary.BytesToCopy += action.BytesToCopy;
+                        if (action.OverwritesTarget)
+                            summary.Overwrites++;
                         break;
                     case SyncActionType.CopyRightToLeft:
                         summary.CopyToLeft++;
                         summary.BytesToCopy += action.BytesToCopy;
+                        if (action.OverwritesTarget)
+                            summary.Overwrites++;
                         break;
                     case SyncActionType.DeleteLeft:
                         summary.DeleteLeft++;
