@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using NUnit.Framework;
 using Sync2.Core.Models;
 using Sync2.Core.Profiles;
@@ -18,6 +20,11 @@ namespace Sync2.Core.Tests
             p.BackupEnabled = true;
             p.BackupRoot = @"D:\SyncBackup";
             return p;
+        }
+
+        private static bool HasProblem(IList<string> problems, string text)
+        {
+            return problems.Any(m => m.IndexOf(text, StringComparison.OrdinalIgnoreCase) >= 0);
         }
 
         [Test]
@@ -39,7 +46,7 @@ namespace Sync2.Core.Tests
         {
             SyncProfile p = Valid();
             p.RightPath = @"C:\Data\Left\Sub";
-            Assert.That(p.Validate(), Has.Some.Contains("must be different"));
+            Assert.That(HasProblem(p.Validate(), "must be different"), Is.True);
         }
 
         [Test]
@@ -51,11 +58,11 @@ namespace Sync2.Core.Tests
 
             SyncProfile equal = Valid();
             equal.BackupRoot = @"C:\Data\Left";
-            Assert.That(equal.Validate(), Has.Some.Contains("backup folder"));
+            Assert.That(HasProblem(equal.Validate(), "backup folder"), Is.True);
 
             SyncProfile containing = Valid();
             containing.BackupRoot = @"C:\Data";
-            Assert.That(containing.Validate(), Has.Some.Contains("backup folder"));
+            Assert.That(HasProblem(containing.Validate(), "backup folder"), Is.True);
         }
 
         [Test]
@@ -63,7 +70,7 @@ namespace Sync2.Core.Tests
         {
             SyncProfile p = Valid();
             p.BackupRoot = string.Empty;
-            Assert.That(p.Validate(), Has.Some.Contains("no backup folder"));
+            Assert.That(HasProblem(p.Validate(), "no backup folder"), Is.True);
         }
 
         [Test]
