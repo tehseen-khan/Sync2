@@ -1,0 +1,72 @@
+# Sync2
+
+Folder synchronization for Windows in the spirit of FreeFileSync: compare two folders (local or network), review the
+differences, authorize what should happen, and keep backups of everything that gets overwritten or deleted.
+
+Targets .NET Framework 4.8 (C# 7.3). Solution `Sync2.sln` contains:
+
+| Project | Purpose |
+|---|---|
+| `Sync2.Core` | Engine library: scanner, comparer, planner, executor, backup manager, snapshot store, profiles, network logins |
+| `Sync2.App` | WinForms application (`Sync2.exe`) |
+| `Sync2.Cli` | Command-line runner (`Sync2c.exe`) for unattended and scheduled runs |
+| `Sync2.Core.Tests` | NUnit tests (real temp folders for the end-to-end tests) |
+
+Build: open `Sync2.sln` in Visual Studio 2019/2022 (NuGet restore pulls Newtonsoft.Json and NUnit), or `msbuild Sync2.sln`.
+
+## How a sync works
+
+1. **Scan** both folders in parallel (UNC paths supported, junctions skipped by default, include/exclude globs).
+2. **Compare** by time and size (default, 2 s tolerance, optional 1-hour DST tolerance) or by file content.
+3. **Plan** according to the mode:
+   * **Mirror**: left is master, right is made identical, including deletions.
+   * **Update**: copy new/newer files left to right, never delete.
+   * **Two-way**: changes flow both ways; deletions are propagated using the snapshot of the last successful sync.
+   Anything uncertain (conflicts) is planned but left **unauthorized**.
+4. **Review** in the grid: check/uncheck rows, change direction (right-click), filter by difference type.
+5. **Execute** only the authorized actions. Files are copied to `*.sync2tmp` and renamed into place; the file being
+   replaced or deleted is moved to the backup folder first (`Overwritten\` and `Deleted\`, timestamp suffix per run).
+   Source/target are re-checked right before each action and skipped if they changed after the comparison.
+
+## Command line
+
+```
+Sync2c list
+Sync2c compare  <profile>
+Sync2c run      <profile> [--dry-run] [--quiet] [--max-deletes N] [--max-delete-percent P] [--no-delete-guard]
+Sync2c schedule <profile> (--daily HH:mm | --every-minutes N) [--dry-run]
+Sync2c unschedule <profile>
+```
+
+`<profile>` is a profile name or id from the app. `run` executes what the app would pre-select; conflicts are
+reported, never resolved unattended. Exit codes: 0 ok, 1 finished with items needing attention, 2 error/usage,
+3 aborted by the safety guard, 4 cancelled, 5 not enough disk space, 6 profile already running.
+
+**Safety guard:** before anything is changed, a run is aborted when the plan deletes more than `--max-deletes` items or
+more than `--max-delete-percent` percent (default 50, from 10 deletions on) of all items. This protects against an
+unplugged drive or empty source folder turning a mirror into mass deletion.
+
+**Scheduling:** `Sync2c schedule "My profile" --daily 02:00` creates a Windows Task Scheduler task `Sync2\My profile`
+that runs as you while you are logged on. For "run whether logged on or not", edit the task in Task Scheduler.
+Keep `Sync2c.exe` where it was when you created the task.
+
+## Network shares and logins
+
+UNC paths (`\\server\share\folder`) work with your normal Windows session. A profile can additionally define a login
+per side; the password is stored encrypted with Windows DPAPI (current user), so it is only usable by the same
+Windows user on the same PC. If a share is already connected with different credentials, Windows refuses a second
+login to the same server; disconnect it first (`net use \\server\share /delete`).
+
+## Files Sync2 writes
+
+| Path | Content |
+|---|---|
+| `%AppData%\Sync2\profiles.json` | Profiles (passwords encrypted) |
+| `%AppData%\Sync2\state\<profile id>.state.json` | Snapshot of the last sync (needed for two-way deletions) |
+| `%AppData%\Sync2\logs\yyyyMMdd_<profile>.log` | Run logs |
+| your backup folder | `Overwritten\...` and `Deleted\...` |
+
+## Limits
+
+Execution is sequential (deliberate for network shares); locked files are skipped without VSS; no real-time monitoring;
+folder timestamps are not synchronized. Without a backup folder, deleted and replaced files are removed permanently.

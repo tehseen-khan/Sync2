@@ -4,6 +4,7 @@ using System.IO;
 using Sync2.Core.Backups;
 using Sync2.Core.Comparison;
 using Sync2.Core.Models;
+using Sync2.Core.Network;
 using Sync2.Core.Scanning;
 
 namespace Sync2.Core.Profiles
@@ -26,6 +27,10 @@ namespace Sync2.Core.Profiles
             ExcludePatterns = string.Empty;
             BackupEnabled = true;
             BackupRoot = string.Empty;
+            LeftUser = string.Empty;
+            LeftPasswordProtected = string.Empty;
+            RightUser = string.Empty;
+            RightPasswordProtected = string.Empty;
         }
 
         /// <summary>Stable identifier (also the name of the profile's snapshot file).</summary>
@@ -47,6 +52,15 @@ namespace Sync2.Core.Profiles
 
         public bool BackupEnabled { get; set; }
         public string BackupRoot { get; set; }
+
+        /// <summary>Optional login for a network share on the left side (DOMAIN\user). Used for UNC paths only.</summary>
+        public string LeftUser { get; set; }
+
+        /// <summary>Password for <see cref="LeftUser"/>, DPAPI-encrypted (see <see cref="CredentialProtector"/>).</summary>
+        public string LeftPasswordProtected { get; set; }
+
+        public string RightUser { get; set; }
+        public string RightPasswordProtected { get; set; }
 
         /// <summary>Keep at most this many backup versions per file; 0 = unlimited.</summary>
         public int BackupMaxVersions { get; set; }
@@ -131,6 +145,9 @@ namespace Sync2.Core.Profiles
                 }
             }
 
+            ValidateLogin("left", LeftPath, LeftUser, LeftPasswordProtected, errors);
+            ValidateLogin("right", RightPath, RightUser, RightPasswordProtected, errors);
+
             if (BackupEnabled)
             {
                 if (string.IsNullOrWhiteSpace(BackupRoot))
@@ -144,6 +161,18 @@ namespace Sync2.Core.Profiles
             }
 
             return errors;
+        }
+
+        private static void ValidateLogin(string side, string path, string user, string protectedPassword,
+                                          List<string> errors)
+        {
+            if (string.IsNullOrWhiteSpace(user))
+                return;
+
+            if (!NetworkConnection.IsUncPath(path))
+                errors.Add("The " + side + " login is only used for network paths (\\\\server\\share\\...).");
+            if (string.IsNullOrEmpty(protectedPassword))
+                errors.Add("The " + side + " login needs a password.");
         }
 
         private void ValidateBackupRoot(List<string> errors)

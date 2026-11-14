@@ -14,6 +14,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Sync2.Core\Sync2.Core.csproj" />
+    <ProjectReference Include="..\Sync2.Cli\Sync2.Cli.csproj" />
   </ItemGroup>
 
 </Project>

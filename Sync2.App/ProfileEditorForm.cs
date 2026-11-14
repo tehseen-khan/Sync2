@@ -3,6 +3,7 @@ using System.Drawing;
 using System.Windows.Forms;
 using Sync2.Core.Comparison;
 using Sync2.Core.Models;
+using Sync2.Core.Network;
 using Sync2.Core.Profiles;
 
 namespace Sync2.App
@@ -16,6 +17,10 @@ namespace Sync2.App
         private TextBox _left;
         private TextBox _right;
         private TextBox _backupRoot;
+        private readonly TextBox _leftUser = new TextBox();
+        private readonly TextBox _leftPassword = new TextBox();
+        private readonly TextBox _rightUser = new TextBox();
+        private readonly TextBox _rightPassword = new TextBox();
         private readonly ComboBox _mode = new ComboBox();
         private readonly ComboBox _method = new ComboBox();
         private readonly NumericUpDown _tolerance = new NumericUpDown();
@@ -41,7 +46,7 @@ namespace Sync2.App
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
-            ClientSize = new Size(720, 650);
+            ClientSize = new Size(720, 800);
 
             BuildLayout();
             LoadFromProfile(_original);
@@ -63,6 +68,17 @@ namespace Sync2.App
             AddRow("Profile name", _name);
             AddRow("Left folder", CreatePathRow(out _left));
             AddRow("Right folder", CreatePathRow(out _right));
+
+            _leftUser.Dock = DockStyle.Fill;
+            AddRow("Left login (network share, optional)", _leftUser);
+            _leftPassword.Dock = DockStyle.Fill;
+            _leftPassword.UseSystemPasswordChar = true;
+            AddRow("Left password (blank = keep stored)", _leftPassword);
+            _rightUser.Dock = DockStyle.Fill;
+            AddRow("Right login (network share, optional)", _rightUser);
+            _rightPassword.Dock = DockStyle.Fill;
+            _rightPassword.UseSystemPasswordChar = true;
+            AddRow("Right password (blank = keep stored)", _rightPassword);
 
             _mode.DropDownStyle = ComboBoxStyle.DropDownList;
             _mode.Items.AddRange(new object[]
@@ -204,6 +220,8 @@ namespace Sync2.App
             _name.Text = p.Name;
             _left.Text = p.LeftPath;
             _right.Text = p.RightPath;
+            _leftUser.Text = p.LeftUser;
+            _rightUser.Text = p.RightUser;
             _mode.SelectedIndex = (int)p.Mode;
             _method.SelectedIndex = (int)p.CompareMethod;
             _tolerance.Value = Math.Max(_tolerance.Minimum, Math.Min(_tolerance.Maximum, p.TimeToleranceSeconds));
@@ -224,6 +242,20 @@ namespace Sync2.App
             p.Name = _name.Text.Trim();
             p.LeftPath = _left.Text.Trim();
             p.RightPath = _right.Text.Trim();
+
+            // Passwords are stored encrypted (Windows DPAPI). A blank box keeps the stored one; clearing the
+            // login name removes the stored password.
+            p.LeftUser = _leftUser.Text.Trim();
+            if (p.LeftUser.Length == 0)
+                p.LeftPasswordProtected = string.Empty;
+            else if (_leftPassword.Text.Length > 0)
+                p.LeftPasswordProtected = CredentialProtector.Protect(_leftPassword.Text);
+
+            p.RightUser = _rightUser.Text.Trim();
+            if (p.RightUser.Length == 0)
+                p.RightPasswordProtected = string.Empty;
+            else if (_rightPassword.Text.Length > 0)
+                p.RightPasswordProtected = CredentialProtector.Protect(_rightPassword.Text);
             p.Mode = (SyncMode)_mode.SelectedIndex;
             p.CompareMethod = (CompareMethod)_method.SelectedIndex;
             p.TimeToleranceSeconds = (int)_tolerance.Value;

@@ -49,8 +49,9 @@ namespace Sync2.Core.Engine
     }
 
     /// <summary>
-    /// Runs the full pipeline for a profile: scan, compare, plan, execute with backup, then store the snapshot
-    /// and apply backup retention. UI-independent, so it can also serve a console or scheduled runner.
+    /// Runs the full pipeline for a profile: connect (network logins), scan, compare, plan, execute with backup,
+    /// then store the snapshot and apply backup retention. UI-independent: used by the WinForms app and the
+    /// command-line runner.
     /// </summary>
     public sealed class SyncEngine
     {
@@ -92,38 +93,45 @@ namespace Sync2.Core.Engine
             FolderScanner scanner = new FolderScanner(snapshotOfProfile.CreateScanOptions());
 
             if (status != null)
-                status.Report("Scanning folders...");
+                status.Report("Connecting...");
 
-            CallbackProgress<ScanProgress> scanProgress = new CallbackProgress<ScanProgress>(p =>
+            // Connecting can block on slow servers, so it runs off the caller's thread.
+            using (NetworkSession network = await Task.Run(() => NetworkSession.Open(snapshotOfProfile)).ConfigureAwait(false))
             {
                 if (status != null)
-                    status.Report(string.Format("Scanning {0}: {1:N0} items - {2}",
-                                                p.Side == ScanSide.Left ? "left" : "right", p.ItemsFound, p.CurrentDirectory));
-            });
+                    status.Report("Scanning folders...");
 
-            ScanPair pair = await scanner.ScanBothAsync(snapshotOfProfile.LeftPath, snapshotOfProfile.RightPath,
-                                                        scanProgress, cancellationToken).ConfigureAwait(false);
+                CallbackProgress<ScanProgress> scanProgress = new CallbackProgress<ScanProgress>(p =>
+                {
+                    if (status != null)
+                        status.Report(string.Format("Scanning {0}: {1:N0} items - {2}",
+                                                    p.Side == ScanSide.Left ? "left" : "right", p.ItemsFound, p.CurrentDirectory));
+                });
 
-            CallbackProgress<CompareProgress> compareProgress = new CallbackProgress<CompareProgress>(p =>
-            {
+                ScanPair pair = await scanner.ScanBothAsync(snapshotOfProfile.LeftPath, snapshotOfProfile.RightPath,
+                                                            scanProgress, cancellationToken).ConfigureAwait(false);
+
+                CallbackProgress<CompareProgress> compareProgress = new CallbackProgress<CompareProgress>(p =>
+                {
+                    if (status != null)
+                        status.Report(string.Format("Comparing file contents: {0:N0} / {1:N0}", p.Completed, p.Total));
+                });
+
                 if (status != null)
-                    status.Report(string.Format("Comparing file contents: {0:N0} / {1:N0}", p.Completed, p.Total));
-            });
+                    status.Report("Comparing...");
 
-            if (status != null)
-                status.Report("Comparing...");
+                IReadOnlyList<DiffItem> diffs = await Task.Run(
+                    () => new FolderComparer(compareOptions, null).Compare(pair.Left, pair.Right, compareProgress, cancellationToken),
+                    cancellationToken).ConfigureAwait(false);
 
-            IReadOnlyList<DiffItem> diffs = await Task.Run(
-                () => new FolderComparer(compareOptions, null).Compare(pair.Left, pair.Right, compareProgress, cancellationToken),
-                cancellationToken).ConfigureAwait(false);
+                SyncSnapshot snapshot = await Task.Run(() => _stateStore.Load(snapshotOfProfile.Id)).ConfigureAwait(false);
+                SyncPlan plan = new SyncPlanner(compareOptions).CreatePlan(diffs, snapshotOfProfile.Mode, snapshot);
 
-            SyncSnapshot snapshot = await Task.Run(() => _stateStore.Load(snapshotOfProfile.Id)).ConfigureAwait(false);
-            SyncPlan plan = new SyncPlanner(compareOptions).CreatePlan(diffs, snapshotOfProfile.Mode, snapshot);
+                List<string> scanErrors = new List<string>(pair.Left.Errors);
+                scanErrors.AddRange(pair.Right.Errors);
 
-            List<string> scanErrors = new List<string>(pair.Left.Errors);
-            scanErrors.AddRange(pair.Right.Errors);
-
-            return new ComparisonSession(snapshotOfProfile, scanErrors, diffs, plan, snapshot, compareOptions);
+                return new ComparisonSession(snapshotOfProfile, scanErrors, diffs, plan, snapshot, compareOptions);
+            }
         }
 
         /// <summary>
@@ -150,26 +158,29 @@ namespace Sync2.Core.Engine
                 options.Backup = backup;
             }
 
-            ExecutionReport report = await new SyncExecutor()
-                .ExecuteAsync(session.Plan, options, progress, cancellationToken).ConfigureAwait(false);
-
-            if (!dryRun)
+            using (NetworkSession network = await Task.Run(() => NetworkSession.Open(profile)).ConfigureAwait(false))
             {
-                await Task.Run(() =>
+                ExecutionReport report = await new SyncExecutor()
+                    .ExecuteAsync(session.Plan, options, progress, cancellationToken).ConfigureAwait(false);
+
+                if (!dryRun)
                 {
-                    SyncSnapshot snapshot = SnapshotBuilder.Build(session.Snapshot, session.Diffs, report);
-                    _stateStore.Save(profile.Id, snapshot);
-
-                    if (backup != null)
+                    await Task.Run(() =>
                     {
-                        BackupRetention retention = profile.CreateRetention();
-                        if (retention.IsActive)
-                            backup.ApplyRetention(retention, DateTime.Now);
-                    }
-                }).ConfigureAwait(false);
-            }
+                        SyncSnapshot snapshot = SnapshotBuilder.Build(session.Snapshot, session.Diffs, report);
+                        _stateStore.Save(profile.Id, snapshot);
 
-            return report;
+                        if (backup != null)
+                        {
+                            BackupRetention retention = profile.CreateRetention();
+                            if (retention.IsActive)
+                                backup.ApplyRetention(retention, DateTime.Now);
+                        }
+                    }).ConfigureAwait(false);
+                }
+
+                return report;
+            }
         }
 
         /// <summary>Deletes the stored sync history of a profile (the next two-way run starts as a first sync).</summary>

@@ -592,13 +592,7 @@ namespace Sync2.App
         {
             try
             {
-                string directory = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Sync2", "logs");
-                Directory.CreateDirectory(directory);
-                string safeName = new string(profile.Name.Select(c => char.IsLetterOrDigit(c) ? c : '_').ToArray());
-                string file = Path.Combine(directory, DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + "_" + safeName + ".log");
-                report.WriteLog(file);
-                AppendLog("Log written to " + file);
+                AppendLog("Log written to " + RunLog.WriteReport(profile.Name, report));
             }
             catch (IOException ex)
             {
