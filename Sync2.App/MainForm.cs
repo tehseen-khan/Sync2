@@ -68,6 +68,7 @@ namespace Sync2.App
         private ToolStripButton _btnCancel;
         private ToolStripButton _btnCheckAll;
         private ToolStripButton _btnUncheckAll;
+        private ToolStripButton _btnResetHistory;
         private ToolStrip _toolbar;
         private ToolStrip _filterBar;
         private Label _pathsLabel;
@@ -167,6 +168,9 @@ namespace Sync2.App
             _btnCancel = MakeButton("Cancel", (s, e) => CancelRun());
             _btnCheckAll = MakeButton("Check all shown", (s, e) => SetAuthorizedForVisible(true));
             _btnUncheckAll = MakeButton("Uncheck all shown", (s, e) => SetAuthorizedForVisible(false));
+            _btnResetHistory = MakeButton("Reset history", (s, e) => ResetHistory());
+            _btnResetHistory.ToolTipText = "Forget the stored last-sync state of this profile. The next two-way run then " +
+                                           "treats it as a first sync and does not propagate deletions.";
 
             bar.Items.Add(new ToolStripLabel("Profile:"));
             bar.Items.Add(_cboProfile);
@@ -181,6 +185,8 @@ namespace Sync2.App
             bar.Items.Add(new ToolStripSeparator());
             bar.Items.Add(_btnCheckAll);
             bar.Items.Add(_btnUncheckAll);
+            bar.Items.Add(new ToolStripSeparator());
+            bar.Items.Add(_btnResetHistory);
             return bar;
         }
 
@@ -434,6 +440,26 @@ namespace Sync2.App
             _profiles.Remove(profile);
             ReloadProfileCombo(null);
             SaveProfiles();
+        }
+
+        private void ResetHistory()
+        {
+            SyncProfile profile = SelectedProfile;
+            if (profile == null)
+                return;
+
+            DialogResult answer = MessageBox.Show(this,
+                "Forget the stored sync history of \"" + profile.Name + "\"?\r\n\r\n" +
+                "Two-way mode will then treat the next run as a first sync: files missing on one side are copied " +
+                "from the other side instead of being deleted. No files are touched now.",
+                "Reset history", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (answer != DialogResult.Yes)
+                return;
+
+            _engine.ForgetState(profile.Id);
+            ClearSession();
+            AppendLog("Sync history of \"" + profile.Name + "\" was reset.");
+            _statusLabel.Text = "History reset. Compare again.";
         }
 
         // ---- Compare / Synchronize -----------------------------------------------------------
@@ -1002,6 +1028,7 @@ namespace Sync2.App
             _btnSync.Enabled = hasSession && !_busy;
             _btnCheckAll.Enabled = hasSession && !_busy;
             _btnUncheckAll.Enabled = hasSession && !_busy;
+            _btnResetHistory.Enabled = hasProfile && !_busy;
             _btnCancel.Enabled = _busy;
         }
 

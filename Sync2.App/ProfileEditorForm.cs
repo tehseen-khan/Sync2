@@ -85,7 +85,8 @@ namespace Sync2.App
             {
                 "Mirror - left is master, right is made identical (incl. deletions)",
                 "Update - copy new/newer files left to right, never delete",
-                "Two-way - propagate changes and deletions both ways"
+                "Two-way - add, update and delete in both directions (uses the last-sync history)",
+                "Two-way, add/update only - copy missing and newer files both ways, never delete"
             });
             _mode.Dock = DockStyle.Fill;
             AddRow("Synchronization mode", _mode);

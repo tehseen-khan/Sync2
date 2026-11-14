@@ -49,6 +49,9 @@ namespace Sync2.Core.Planning
                     case SyncMode.TwoWay:
                         actions.Add(PlanTwoWay(diff, snapshot));
                         break;
+                    case SyncMode.TwoWayNoDelete:
+                        actions.Add(PlanTwoWayNoDelete(diff, snapshot));
+                        break;
                     default:
                         throw new ArgumentOutOfRangeException(nameof(mode));
                 }
@@ -91,6 +94,23 @@ namespace Sync2.Core.Planning
                     return Skip(d, false, "Right is newer (kept)");
                 default:
                     return Skip(d, true, d.Note ?? "Conflict");
+            }
+        }
+
+        /// <summary>
+        /// Union merge: whatever exists on only one side is copied to the other, regardless of the snapshot.
+        /// Items that exist on both sides but differ are decided exactly as in two-way mode.
+        /// </summary>
+        private SyncAction PlanTwoWayNoDelete(DiffItem d, SyncSnapshot snapshot)
+        {
+            switch (d.Type)
+            {
+                case DiffType.LeftOnly:
+                    return Copy(d, true, true, false, "Only on left (copied to right; this mode never deletes)");
+                case DiffType.RightOnly:
+                    return Copy(d, false, true, false, "Only on right (copied to left; this mode never deletes)");
+                default:
+                    return PlanTwoWay(d, snapshot);
             }
         }
 

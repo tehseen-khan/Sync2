@@ -289,6 +289,44 @@ namespace Sync2.Core.Tests
         }
 
         [Test]
+        public void TwoWayNoDelete_MergesDivergedCopies_EvenWithSnapshot()
+        {
+            Write(_left, "a.txt", "a", T0);
+            Write(_left, "b.txt", "b", T0);
+            Write(_left, "c.txt", "c", T0);
+            Outcome first = Run(SyncMode.TwoWay);
+            SyncSnapshot snapshot = SnapshotBuilder.Build(null, first.Diffs, first.Report);
+
+            // Diverge: each side loses a different file.
+            File.Delete(Path.Combine(_left, "b.txt"));
+            File.Delete(Path.Combine(_right, "c.txt"));
+
+            Run(SyncMode.TwoWayNoDelete, snapshot);
+
+            Assert.That(File.ReadAllText(Path.Combine(_left, "b.txt")), Is.EqualTo("b"));
+            Assert.That(File.ReadAllText(Path.Combine(_right, "c.txt")), Is.EqualTo("c"));
+            Assert.That(File.Exists(Path.Combine(_left, "a.txt")), Is.True);
+            Assert.That(Directory.Exists(Path.Combine(_backup, "Deleted")), Is.False, "nothing may be deleted");
+        }
+
+        [Test]
+        public void TwoWay_WithSnapshot_PropagatesBothDeletions_UnlikeNoDeleteMode()
+        {
+            Write(_left, "a.txt", "a", T0);
+            Write(_left, "b.txt", "b", T0);
+            Write(_left, "c.txt", "c", T0);
+            Outcome first = Run(SyncMode.TwoWay);
+            SyncSnapshot snapshot = SnapshotBuilder.Build(null, first.Diffs, first.Report);
+            File.Delete(Path.Combine(_left, "b.txt"));
+            File.Delete(Path.Combine(_right, "c.txt"));
+
+            Run(SyncMode.TwoWay, snapshot);
+
+            Assert.That(File.Exists(Path.Combine(_right, "b.txt")), Is.False);
+            Assert.That(File.Exists(Path.Combine(_left, "c.txt")), Is.False);
+        }
+
+        [Test]
         public void TwoWay_ChangesFlowBothWays()
         {
             Write(_left, "l.txt", "from left", T0);

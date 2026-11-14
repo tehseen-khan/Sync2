@@ -271,3 +271,63 @@ namespace Sync2.Core.Tests
         }
     }
 }
+
+namespace Sync2.Core.Tests
+{
+    [NUnit.Framework.TestFixture]
+    public class TwoWayNoDeleteTests
+    {
+        private static Sync2.Core.Models.SyncAction PlanSingle(
+            Sync2.Core.Models.DiffItem diff, Sync2.Core.Models.SyncSnapshot snapshot)
+        {
+            Sync2.Core.Planning.SyncPlanner planner = new Sync2.Core.Planning.SyncPlanner(new Sync2.Core.Comparison.CompareOptions());
+            return planner.CreatePlan(new[] { diff }, Sync2.Core.Models.SyncMode.TwoWayNoDelete, snapshot).Actions[0];
+        }
+
+        [NUnit.Framework.Test]
+        public void MissingOnRight_IsCopiedBack_EvenWhenSnapshotSaysItExistedAndIsUnchanged()
+        {
+            System.DateTime t = TestData.T0;
+            Sync2.Core.Models.SyncSnapshot snapshot = new Sync2.Core.Models.SyncSnapshot();
+            snapshot.Entries["a.txt"] = new Sync2.Core.Models.SnapshotEntry(false, 10, t, 10, t);
+
+            Sync2.Core.Models.SyncAction action = PlanSingle(
+                new Sync2.Core.Models.DiffItem("a.txt", TestData.MakeFile("a.txt", 10, t), null, Sync2.Core.Models.DiffType.LeftOnly, null),
+                snapshot);
+
+            NUnit.Framework.Assert.That(action.Type, NUnit.Framework.Is.EqualTo(Sync2.Core.Models.SyncActionType.CopyLeftToRight));
+            NUnit.Framework.Assert.That(action.Authorized, NUnit.Framework.Is.True);
+            NUnit.Framework.Assert.That(action.IsConflict, NUnit.Framework.Is.False);
+        }
+
+        [NUnit.Framework.Test]
+        public void MissingOnLeft_IsCopiedBack()
+        {
+            Sync2.Core.Models.SyncAction action = PlanSingle(
+                new Sync2.Core.Models.DiffItem("b.txt", null, TestData.MakeFile("b.txt", 5, TestData.T0), Sync2.Core.Models.DiffType.RightOnly, null),
+                null);
+
+            NUnit.Framework.Assert.That(action.Type, NUnit.Framework.Is.EqualTo(Sync2.Core.Models.SyncActionType.CopyRightToLeft));
+            NUnit.Framework.Assert.That(action.Authorized, NUnit.Framework.Is.True);
+        }
+
+        [NUnit.Framework.Test]
+        public void ChangedOnOneSide_IsPropagated_AndBothChanged_IsConflict()
+        {
+            System.DateTime t = TestData.T0;
+            Sync2.Core.Models.SyncSnapshot snapshot = new Sync2.Core.Models.SyncSnapshot();
+            snapshot.Entries["a.txt"] = new Sync2.Core.Models.SnapshotEntry(false, 10, t, 10, t);
+
+            Sync2.Core.Models.SyncAction oneSide = PlanSingle(
+                new Sync2.Core.Models.DiffItem("a.txt", TestData.MakeFile("a.txt", 20, t.AddMinutes(5)), TestData.MakeFile("a.txt", 10, t),
+                                               Sync2.Core.Models.DiffType.LeftNewer, null), snapshot);
+            NUnit.Framework.Assert.That(oneSide.Type, NUnit.Framework.Is.EqualTo(Sync2.Core.Models.SyncActionType.CopyLeftToRight));
+
+            Sync2.Core.Models.SyncAction both = PlanSingle(
+                new Sync2.Core.Models.DiffItem("a.txt", TestData.MakeFile("a.txt", 20, t.AddMinutes(5)), TestData.MakeFile("a.txt", 15, t.AddMinutes(3)),
+                                               Sync2.Core.Models.DiffType.LeftNewer, null), snapshot);
+            NUnit.Framework.Assert.That(both.IsConflict, NUnit.Framework.Is.True);
+            NUnit.Framework.Assert.That(both.Authorized, NUnit.Framework.Is.False);
+        }
+    }
+}
