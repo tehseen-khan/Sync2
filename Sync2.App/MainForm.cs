@@ -12,6 +12,7 @@ using System.Windows.Forms;
 using Sync2.Core.Engine;
 using Sync2.Core.Execution;
 using Sync2.Core.Models;
+using Sync2.Core.Planning;
 using Sync2.Core.Profiles;
 using Sync2.Core.State;
 
@@ -69,6 +70,16 @@ namespace Sync2.App
         private ToolStripButton _btnCheckAll;
         private ToolStripButton _btnUncheckAll;
         private ToolStripButton _btnResetHistory;
+        private ToolStripDropDownButton _ddAction;
+        private ToolStripDropDownButton _ddState;
+        private ToolStripMenuItem _miShowChecked;
+        private ToolStripMenuItem _miShowUnchecked;
+        private ToolStripTextBox _txtPathFilter;
+        private ToolStripStatusLabel _rowsLabel;
+        private readonly Dictionary<SyncActionType, ToolStripMenuItem> _actionFilterItems =
+            new Dictionary<SyncActionType, ToolStripMenuItem>();
+        private readonly System.Windows.Forms.Timer _filterTimer = new System.Windows.Forms.Timer();
+        private bool _updatingFilters;
         private ToolStrip _toolbar;
         private ToolStrip _filterBar;
         private Label _pathsLabel;
@@ -95,12 +106,20 @@ namespace Sync2.App
                 LoadProfiles();
             };
             FormClosing += OnFormClosing;
+            FormClosed += (s, e) => _filterTimer.Dispose();
         }
 
         // ---- UI construction -----------------------------------------------------------------
 
         private void BuildUi()
         {
+            _filterTimer.Interval = 250;
+            _filterTimer.Tick += (s, e) =>
+            {
+                _filterTimer.Stop();
+                ApplyFilter();
+            };
+
             _split = new SplitContainer();
             _split.Dock = DockStyle.Fill;
             _split.Orientation = Orientation.Horizontal;
@@ -129,6 +148,7 @@ namespace Sync2.App
             _statusLabel = new ToolStripStatusLabel("Ready");
             _statusLabel.Spring = true;
             _statusLabel.TextAlign = ContentAlignment.MiddleLeft;
+            _rowsLabel = new ToolStripStatusLabel();
             _summaryLabel = new ToolStripStatusLabel();
             _progress = new ToolStripProgressBar();
             _progress.Width = 200;
@@ -136,6 +156,7 @@ namespace Sync2.App
             _progress.Visible = false;
             _status = new StatusStrip();
             _status.Items.Add(_statusLabel);
+            _status.Items.Add(_rowsLabel);
             _status.Items.Add(_summaryLabel);
             _status.Items.Add(_progress);
 
@@ -203,7 +224,159 @@ namespace Sync2.App
             AddFilter(bar, "Right newer", true, DiffType.RightNewer);
             AddFilter(bar, "Conflicts", true, DiffType.Conflict, DiffType.Error);
             AddFilter(bar, "Equal", false, DiffType.Equal);
+
+            bar.Items.Add(new ToolStripSeparator());
+            bar.Items.Add(CreateActionFilterMenu());
+            bar.Items.Add(CreateStateFilterMenu());
+            bar.Items.Add(new ToolStripLabel("Path contains:"));
+
+            _txtPathFilter = new ToolStripTextBox();
+            _txtPathFilter.AutoSize = false;
+            _txtPathFilter.Width = 170;
+            _txtPathFilter.ToolTipText = "Show only rows whose path contains this text";
+            _txtPathFilter.TextChanged += (s, e) =>
+            {
+                if (_updatingFilters)
+                    return;
+                _filterTimer.Stop();
+                _filterTimer.Start(); // debounce while typing
+            };
+            bar.Items.Add(_txtPathFilter);
+            bar.Items.Add(MakeButton("Clear column filters", (s, e) => ClearColumnFilters()));
             return bar;
+        }
+
+        private ToolStripDropDownButton CreateActionFilterMenu()
+        {
+            _ddAction = new ToolStripDropDownButton("Action: all");
+            _ddAction.ToolTipText = "Show only rows with the selected planned actions";
+            _ddAction.DropDown.Closing += KeepOpenOnItemClick;
+            AddActionFilterItem("Copy \u2192  (left to right)", SyncActionType.CopyLeftToRight);
+            AddActionFilterItem("\u2190  Copy (right to left)", SyncActionType.CopyRightToLeft);
+            AddActionFilterItem("Delete on left", SyncActionType.DeleteLeft);
+            AddActionFilterItem("Delete on right", SyncActionType.DeleteRight);
+            AddActionFilterItem("No action", SyncActionType.None);
+            return _ddAction;
+        }
+
+        private void AddActionFilterItem(string text, SyncActionType type)
+        {
+            ToolStripMenuItem item = new ToolStripMenuItem(text);
+            item.CheckOnClick = true;
+            item.Checked = true;
+            item.CheckedChanged += (s, e) => OnColumnFilterChanged();
+            _ddAction.DropDownItems.Add(item);
+            _actionFilterItems[type] = item;
+        }
+
+        private ToolStripDropDownButton CreateStateFilterMenu()
+        {
+            _ddState = new ToolStripDropDownButton("State: all");
+            _ddState.ToolTipText = "Show checked rows (will be synchronized), unchecked rows, or both";
+            _ddState.DropDown.Closing += KeepOpenOnItemClick;
+
+            _miShowChecked = new ToolStripMenuItem("Checked (will be synchronized)");
+            _miShowChecked.CheckOnClick = true;
+            _miShowChecked.Checked = true;
+            _miShowChecked.CheckedChanged += (s, e) => OnColumnFilterChanged();
+
+            _miShowUnchecked = new ToolStripMenuItem("Unchecked");
+            _miShowUnchecked.CheckOnClick = true;
+            _miShowUnchecked.Checked = true;
+            _miShowUnchecked.CheckedChanged += (s, e) => OnColumnFilterChanged();
+
+            _ddState.DropDownItems.Add(_miShowChecked);
+            _ddState.DropDownItems.Add(_miShowUnchecked);
+            return _ddState;
+        }
+
+        /// <summary>Keeps a filter drop-down open while several items are ticked.</summary>
+        private static void KeepOpenOnItemClick(object sender, ToolStripDropDownClosingEventArgs e)
+        {
+            if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked)
+                e.Cancel = true;
+        }
+
+        private void OnColumnFilterChanged()
+        {
+            if (_updatingFilters)
+                return;
+            UpdateColumnFilterCaptions();
+            ApplyFilter();
+        }
+
+        private void ClearColumnFilters()
+        {
+            _updatingFilters = true;
+            try
+            {
+                foreach (ToolStripMenuItem item in _actionFilterItems.Values)
+                    item.Checked = true;
+                _miShowChecked.Checked = true;
+                _miShowUnchecked.Checked = true;
+                _txtPathFilter.Text = string.Empty;
+            }
+            finally
+            {
+                _updatingFilters = false;
+            }
+
+            _filterTimer.Stop();
+            UpdateColumnFilterCaptions();
+            ApplyFilter();
+        }
+
+        private void UpdateColumnFilterCaptions()
+        {
+            List<string> names = new List<string>();
+            foreach (KeyValuePair<SyncActionType, ToolStripMenuItem> pair in _actionFilterItems)
+            {
+                if (pair.Value.Checked)
+                    names.Add(ShortActionName(pair.Key));
+            }
+
+            if (names.Count == _actionFilterItems.Count)
+                _ddAction.Text = "Action: all";
+            else if (names.Count == 0)
+                _ddAction.Text = "Action: none";
+            else
+                _ddAction.Text = "Action: " + string.Join(", ", names);
+
+            if (_miShowChecked.Checked && _miShowUnchecked.Checked)
+                _ddState.Text = "State: all";
+            else if (_miShowChecked.Checked)
+                _ddState.Text = "State: checked only";
+            else if (_miShowUnchecked.Checked)
+                _ddState.Text = "State: unchecked only";
+            else
+                _ddState.Text = "State: none";
+        }
+
+        private static string ShortActionName(SyncActionType type)
+        {
+            switch (type)
+            {
+                case SyncActionType.CopyLeftToRight: return "copy \u2192";
+                case SyncActionType.CopyRightToLeft: return "\u2190 copy";
+                case SyncActionType.DeleteLeft: return "delete L";
+                case SyncActionType.DeleteRight: return "delete R";
+                default: return "no action";
+            }
+        }
+
+        private RowFilter BuildRowFilter()
+        {
+            RowFilter filter = new RowFilter();
+            filter.ActionTypes.Clear();
+            foreach (KeyValuePair<SyncActionType, ToolStripMenuItem> pair in _actionFilterItems)
+            {
+                if (pair.Value.Checked)
+                    filter.ActionTypes.Add(pair.Key);
+            }
+            filter.ShowChecked = _miShowChecked.Checked;
+            filter.ShowUnchecked = _miShowUnchecked.Checked;
+            filter.PathContains = _txtPathFilter.Text.Trim();
+            return filter;
         }
 
         private void AddFilter(ToolStrip bar, string name, bool initiallyOn, params DiffType[] types)
@@ -659,6 +832,7 @@ namespace Sync2.App
             if (_grid != null)
             {
                 _grid.RowCount = 0;
+                _rowsLabel.Text = string.Empty;
                 UpdateFilterCounts();
                 UpdateSummary();
             }
@@ -689,13 +863,19 @@ namespace Sync2.App
                 }
             }
 
-            _visibleRows = _allRows.Where(r => shown.Contains(r.Item.Type)).ToList();
+            RowFilter columnFilter = BuildRowFilter();
+            _visibleRows = _allRows
+                .Where(r => shown.Contains(r.Item.Type) && columnFilter.Matches(r.Action, r.Item.RelativePath))
+                .ToList();
             _visibleRows.Sort(CompareRows);
 
             _grid.RowCount = 0;
             _grid.RowCount = _visibleRows.Count;
             _grid.Invalidate();
             UpdateSortGlyphs();
+            _rowsLabel.Text = _session == null
+                ? string.Empty
+                : string.Format("Showing {0:N0} of {1:N0}", _visibleRows.Count, _allRows.Count);
         }
 
         private int CompareRows(GridRow a, GridRow b)
@@ -997,6 +1177,10 @@ namespace Sync2.App
             }
             _grid.Invalidate();
             UpdateSummary();
+
+            // With a "checked only"/"unchecked only" filter the visible set just changed.
+            if (!(_miShowChecked.Checked && _miShowUnchecked.Checked))
+                ApplyFilter();
         }
 
         // ---- State, status and helpers -------------------------------------------------------

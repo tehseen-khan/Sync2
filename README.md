@@ -26,7 +26,9 @@ Build: open `Sync2.sln` in Visual Studio 2019/2022 (NuGet restore pulls Newtonso
      copied from the other side (even if they were deleted there since the last sync), newer/changed files are
      copied to the side that did not change, and nothing is ever deleted.
    Anything uncertain (conflicts) is planned but left **unauthorized**.
-4. **Review** in the grid: check/uncheck rows, change direction (right-click), filter by difference type.
+4. **Review** in the grid: check/uncheck rows, change direction (right-click), filter by difference type and by
+   column (planned action, checked/unchecked, path text). "Check all shown" / "Uncheck all shown" act on the filtered
+   rows, e.g. filter to the delete actions, uncheck them all, clear the filters and synchronize.
 5. **Execute** only the authorized actions. Files are copied to `*.sync2tmp` and renamed into place; the file being
    replaced or deleted is moved to the backup folder first (`Overwritten\` and `Deleted\`, timestamp suffix per run).
    Source/target are re-checked right before each action and skipped if they changed after the comparison.
