@@ -20,6 +20,7 @@ namespace Sync2.Core.Scanning
         private readonly ScanOptions _options;
         private readonly GlobFilter _filter;
         private readonly List<string> _excludedFullPaths;
+        private readonly HashSet<string> _topLevelFolders;
 
         public FolderScanner(ScanOptions options)
         {
@@ -34,6 +35,9 @@ namespace Sync2.Core.Scanning
                 if (!string.IsNullOrWhiteSpace(path))
                     _excludedFullPaths.Add(Path.GetFullPath(path).TrimEnd('\\'));
             }
+
+            if (options.TopLevelFolders.Count > 0)
+                _topLevelFolders = new HashSet<string>(options.TopLevelFolders, StringComparer.OrdinalIgnoreCase);
         }
 
         /// <summary>
@@ -82,6 +86,51 @@ namespace Sync2.Core.Scanning
             if (string.IsNullOrWhiteSpace(rootPath))
                 throw new ArgumentException("Root path is empty.", nameof(rootPath));
 
+            Dictionary<string, FileEntry> entries =
+                new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
+            List<string> errors = new List<string>();
+
+            string fullRoot = ScanRoot(rootPath, string.Empty, side, progress, cancellationToken, entries, errors);
+            return new ScanResult(fullRoot, entries, errors);
+        }
+
+        /// <summary>
+        /// Scans several source folders into one result. Every path is prefixed with the source's
+        /// <see cref="SourceFolder.Name"/> (plus an entry for that folder itself), so the result looks like a single
+        /// tree with one top-level folder per source. Filters apply relative to each source, not to the prefixed path.
+        /// </summary>
+        /// <exception cref="DirectoryNotFoundException">Any source is missing or unreachable: the whole scan fails,
+        /// so a disconnected source can never look like "everything was deleted".</exception>
+        public ScanResult ScanSources(IReadOnlyList<SourceFolder> sources, ScanSide side,
+                                      IProgress<ScanProgress> progress, CancellationToken cancellationToken)
+        {
+            if (sources == null) throw new ArgumentNullException(nameof(sources));
+            if (sources.Count == 0) throw new ArgumentException("At least one source folder is required.", nameof(sources));
+
+            Dictionary<string, FileEntry> entries =
+                new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
+            List<string> errors = new List<string>();
+            List<SourceFolder> resolved = new List<SourceFolder>();
+
+            foreach (SourceFolder source in sources)
+            {
+                if (!SourceFolder.IsValidName(source.Name))
+                    throw new ArgumentException("Invalid source name: \"" + source.Name + "\".", nameof(sources));
+
+                string fullRoot = ScanRoot(source.FolderPath, source.Name, side, progress, cancellationToken, entries, errors);
+                resolved.Add(new SourceFolder(fullRoot, source.Name));
+            }
+
+            return new ScanResult(RootSet.Multi(resolved), entries, errors);
+        }
+
+        private string ScanRoot(string rootPath, string namePrefix, ScanSide side, IProgress<ScanProgress> progress,
+                                CancellationToken cancellationToken, Dictionary<string, FileEntry> entries,
+                                List<string> errors)
+        {
+            if (string.IsNullOrWhiteSpace(rootPath))
+                throw new ArgumentException("A folder path is empty.", nameof(rootPath));
+
             DirectoryInfo rootInfo = new DirectoryInfo(rootPath);
             if (!rootInfo.Exists)
                 throw new DirectoryNotFoundException("Folder not found or not reachable: " + rootPath);
@@ -90,9 +139,10 @@ namespace Sync2.Core.Scanning
             if (!rootPrefix.EndsWith("\\", StringComparison.Ordinal))
                 rootPrefix += "\\";
 
-            Dictionary<string, FileEntry> entries =
-                new Dictionary<string, FileEntry>(StringComparer.OrdinalIgnoreCase);
-            List<string> errors = new List<string>();
+            string keyPrefix = namePrefix.Length == 0 ? string.Empty : namePrefix + "\\";
+            if (namePrefix.Length > 0)
+                entries[namePrefix] = new FileEntry(namePrefix, true, 0L, rootInfo.LastWriteTimeUtc, FileAttributes.Directory);
+
             Stack<DirectoryInfo> pending = new Stack<DirectoryInfo>();
             pending.Push(rootInfo);
 
@@ -109,7 +159,7 @@ namespace Sync2.Core.Scanning
                     foreach (FileSystemInfo info in directory.EnumerateFileSystemInfos())
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        ProcessEntry(info, rootPrefix, entries, pending);
+                        ProcessEntry(info, rootPrefix, keyPrefix, entries, pending);
                     }
                 }
                 catch (UnauthorizedAccessException ex)
@@ -122,10 +172,10 @@ namespace Sync2.Core.Scanning
                 }
             }
 
-            return new ScanResult(rootInfo.FullName, entries, errors);
+            return rootInfo.FullName;
         }
 
-        private void ProcessEntry(FileSystemInfo info, string rootPrefix,
+        private void ProcessEntry(FileSystemInfo info, string rootPrefix, string keyPrefix,
                                   Dictionary<string, FileEntry> entries, Stack<DirectoryInfo> pending)
         {
             FileAttributes attributes = info.Attributes;
@@ -135,11 +185,18 @@ namespace Sync2.Core.Scanning
             if (isReparsePoint && _options.SkipReparsePoints)
                 return;
 
-            string relativePath = info.FullName.Substring(rootPrefix.Length);
+            // Path relative to the scanned folder; filters and the top-level restriction work on this,
+            // the dictionary key additionally carries the source-name prefix of a multi-source scan.
+            string inSource = info.FullName.Substring(rootPrefix.Length);
+            string relativePath = keyPrefix + inSource;
+
+            if (_topLevelFolders != null && inSource.IndexOf('\\') < 0
+                && (!isDirectory || !_topLevelFolders.Contains(inSource)))
+                return;
 
             if (isDirectory)
             {
-                if (IsExcludedFullPath(info.FullName) || _filter.IsExcluded(relativePath, true))
+                if (IsExcludedFullPath(info.FullName) || _filter.IsExcluded(inSource, true))
                     return;
 
                 entries[relativePath] = new FileEntry(
@@ -148,9 +205,9 @@ namespace Sync2.Core.Scanning
             }
             else
             {
-                if (relativePath.EndsWith(TempFileExtension, StringComparison.OrdinalIgnoreCase))
+                if (inSource.EndsWith(TempFileExtension, StringComparison.OrdinalIgnoreCase))
                     return;
-                if (!_filter.IsFileIncluded(relativePath))
+                if (!_filter.IsFileIncluded(inSource))
                     return;
 
                 FileInfo fileInfo = (FileInfo)info;

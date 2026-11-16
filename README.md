@@ -33,6 +33,24 @@ Build: open `Sync2.sln` in Visual Studio 2019/2022 (NuGet restore pulls Newtonso
    replaced or deleted is moved to the backup folder first (`Overwritten\` and `Deleted\`, timestamp suffix per run).
    Source/target are re-checked right before each action and skipped if they changed after the comparison.
 
+## Backing up several folders into one destination
+
+A profile can use **several source folders** instead of one left folder (tick "Back up several source folders" in
+the profile editor, add folders with the button or by dragging them in). Each source is mirrored into its own
+sub-folder of the destination, named after the source (editable, must be unique): `D:\Pictures` and `C:\Work\Docs`
+become `Backup\Pictures` and `Backup\Docs`. Everything else works as for a normal profile: one review grid
+(paths start with the source name), filters, authorization, backup of overwritten/deleted files, safety guard.
+
+* Left is master, so only **Mirror** and **Update** are allowed.
+* Only the sub-folders named after your sources are managed. Other files and folders in the destination are never
+  compared or deleted, and removing a source from the list leaves its existing backup untouched.
+* If any source folder is missing or unreachable (e.g. an unplugged drive), the comparison fails instead of treating
+  it as empty, so its backup cannot be wiped by accident.
+* The destination folder is created on the first run if its parent folder exists.
+* Include/exclude patterns apply relative to each source folder. New profiles pre-fill `$RECYCLE.BIN\` and
+  `System Volume Information\` as excludes, which matters when a whole drive is a source.
+* A network login on the left side applies to every source that is on a network share.
+
 ## Command line
 
 ```

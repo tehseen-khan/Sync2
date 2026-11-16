@@ -537,8 +537,9 @@ namespace Sync2.App
             SyncProfile profile = SelectedProfile;
             _pathsLabel.Text = profile == null
                 ? "No profile. Click New to create one."
-                : string.Format("Left: {0}    Right: {1}    Mode: {2}    Backup: {3}",
-                                profile.LeftPath, profile.RightPath, profile.Mode,
+                : string.Format("{0}: {1}    {2}: {3}    Mode: {4}    Backup: {5}",
+                                profile.IsMultiSource ? "Sources" : "Left", profile.DescribeLeft(),
+                                profile.IsMultiSource ? "Destination" : "Right", profile.RightPath, profile.Mode,
                                 profile.BackupEnabled ? profile.BackupRoot : "OFF (deletions are permanent)");
             RefreshButtons();
         }
@@ -567,7 +568,7 @@ namespace Sync2.App
         {
             SyncProfile profile = new SyncProfile();
             profile.Name = "New profile";
-            profile.ExcludePatterns = "Thumbs.db; desktop.ini; ~$*; *.tmp";
+            profile.ExcludePatterns = "Thumbs.db; desktop.ini; ~$*; *.tmp; $RECYCLE.BIN\\; System Volume Information\\";
 
             using (ProfileEditorForm dialog = new ProfileEditorForm(profile))
             {

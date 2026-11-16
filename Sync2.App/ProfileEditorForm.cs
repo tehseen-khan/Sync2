@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
 using System.Windows.Forms;
 using Sync2.Core.Comparison;
 using Sync2.Core.Models;
@@ -14,6 +16,13 @@ namespace Sync2.App
         private readonly SyncProfile _original;
 
         private readonly TextBox _name = new TextBox();
+        private readonly CheckBox _multiSource = new CheckBox();
+        private readonly DataGridView _sources = new DataGridView();
+        private Label _leftLabel;
+        private Control _leftPanel;
+        private Label _sourcesLabel;
+        private Control _sourcesPanel;
+        private Label _rightLabel;
         private TextBox _left;
         private TextBox _right;
         private TextBox _backupRoot;
@@ -46,7 +55,7 @@ namespace Sync2.App
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
-            ClientSize = new Size(720, 800);
+            ClientSize = new Size(720, 840);
 
             BuildLayout();
             LoadFromProfile(_original);
@@ -66,8 +75,17 @@ namespace Sync2.App
 
             _name.Dock = DockStyle.Fill;
             AddRow("Profile name", _name);
-            AddRow("Left folder", CreatePathRow(out _left));
-            AddRow("Right folder", CreatePathRow(out _right));
+
+            _multiSource.Text = "Back up several source folders into one destination (left is master: Mirror or Update only)";
+            _multiSource.AutoSize = true;
+            _multiSource.CheckedChanged += (s, e) => UpdateSourceMode();
+            AddRow(string.Empty, _multiSource);
+
+            _leftPanel = CreatePathRow(out _left);
+            _leftLabel = AddRow("Left folder", _leftPanel);
+            _sourcesPanel = CreateSourcesPanel();
+            _sourcesLabel = AddRow("Source folders (drag folders here)", _sourcesPanel);
+            _rightLabel = AddRow("Right folder", CreatePathRow(out _right));
 
             _leftUser.Dock = DockStyle.Fill;
             AddRow("Left login (network share, optional)", _leftUser);
@@ -157,7 +175,7 @@ namespace Sync2.App
             box.Dock = DockStyle.Fill;
         }
 
-        private void AddRow(string label, Control control)
+        private Label AddRow(string label, Control control)
         {
             int row = _table.RowCount;
             _table.RowCount = row + 1;
@@ -172,6 +190,121 @@ namespace Sync2.App
             control.Margin = new Padding(3, 4, 3, 4);
             _table.Controls.Add(text, 0, row);
             _table.Controls.Add(control, 1, row);
+            return text;
+        }
+
+        private Panel CreateSourcesPanel()
+        {
+            _sources.Dock = DockStyle.Fill;
+            _sources.AllowUserToAddRows = false;
+            _sources.AllowUserToDeleteRows = false;
+            _sources.AllowUserToResizeRows = false;
+            _sources.RowHeadersVisible = false;
+            _sources.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            _sources.MultiSelect = true;
+            _sources.AllowDrop = true;
+            _sources.BackgroundColor = SystemColors.Window;
+            _sources.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+
+            DataGridViewTextBoxColumn pathColumn = new DataGridViewTextBoxColumn();
+            pathColumn.HeaderText = "Source folder";
+            pathColumn.ReadOnly = true;
+            pathColumn.FillWeight = 70;
+            DataGridViewTextBoxColumn nameColumn = new DataGridViewTextBoxColumn();
+            nameColumn.HeaderText = "Name in destination (editable)";
+            nameColumn.FillWeight = 30;
+            _sources.Columns.Add(pathColumn);
+            _sources.Columns.Add(nameColumn);
+
+            _sources.DragEnter += (s, e) =>
+            {
+                if (e.Data.GetDataPresent(DataFormats.FileDrop))
+                    e.Effect = DragDropEffects.Copy;
+            };
+            _sources.DragDrop += (s, e) =>
+            {
+                string[] dropped = e.Data.GetData(DataFormats.FileDrop) as string[];
+                if (dropped == null)
+                    return;
+                foreach (string path in dropped)
+                {
+                    if (Directory.Exists(path))
+                        AddSource(path);
+                }
+            };
+
+            Button add = new Button();
+            add.Text = "Add folder...";
+            add.Width = 110;
+            add.Click += (s, e) => AddSourceFromDialog();
+
+            Button remove = new Button();
+            remove.Text = "Remove selected";
+            remove.Width = 130;
+            remove.Click += (s, e) => RemoveSelectedSources();
+
+            FlowLayoutPanel buttons = new FlowLayoutPanel();
+            buttons.Dock = DockStyle.Bottom;
+            buttons.Height = 34;
+            buttons.Controls.Add(add);
+            buttons.Controls.Add(remove);
+
+            Panel panel = new Panel();
+            panel.Dock = DockStyle.Fill;
+            panel.Height = 190;
+            panel.Controls.Add(_sources);
+            panel.Controls.Add(buttons);
+            return panel;
+        }
+
+        private void AddSourceFromDialog()
+        {
+            using (FolderBrowserDialog dialog = new FolderBrowserDialog())
+            {
+                dialog.Description = "Select a source folder to back up (repeat for more; folders can also be dragged in).";
+                if (dialog.ShowDialog(this) == DialogResult.OK)
+                    AddSource(dialog.SelectedPath);
+            }
+        }
+
+        private void AddSource(string path)
+        {
+            foreach (DataGridViewRow row in _sources.Rows)
+            {
+                if (string.Equals(Convert.ToString(row.Cells[0].Value), path, StringComparison.OrdinalIgnoreCase))
+                    return;
+            }
+
+            List<string> names = new List<string>();
+            foreach (DataGridViewRow row in _sources.Rows)
+                names.Add(Convert.ToString(row.Cells[1].Value));
+
+            _sources.Rows.Add(path, SourceFolder.SuggestName(path, names));
+        }
+
+        private void RemoveSelectedSources()
+        {
+            List<int> indexes = new List<int>();
+            foreach (DataGridViewRow row in _sources.SelectedRows)
+                indexes.Add(row.Index);
+            indexes.Sort();
+            for (int i = indexes.Count - 1; i >= 0; i--)
+                _sources.Rows.RemoveAt(indexes[i]);
+        }
+
+        /// <summary>Switches between one left folder and the list of source folders.</summary>
+        private void UpdateSourceMode()
+        {
+            bool multi = _multiSource.Checked;
+            _leftLabel.Visible = !multi;
+            _leftPanel.Visible = !multi;
+            _sourcesLabel.Visible = multi;
+            _sourcesPanel.Visible = multi;
+            _rightLabel.Text = multi ? "Destination folder" : "Right folder";
+
+            // Only Mirror (0) and Update (1) make sense when the left side is the master of several folders.
+            if (multi && _mode.SelectedIndex >= 2)
+                _mode.SelectedIndex = 0;
         }
 
         private Control CreatePathRow(out TextBox box)
@@ -220,6 +353,10 @@ namespace Sync2.App
         {
             _name.Text = p.Name;
             _left.Text = p.LeftPath;
+            _sources.Rows.Clear();
+            foreach (SourceFolder source in p.LeftSources)
+                _sources.Rows.Add(source.FolderPath, source.Name);
+            _multiSource.Checked = p.IsMultiSource;
             _right.Text = p.RightPath;
             _leftUser.Text = p.LeftUser;
             _rightUser.Text = p.RightUser;
@@ -235,13 +372,25 @@ namespace Sync2.App
             _maxVersions.Value = Math.Max(_maxVersions.Minimum, Math.Min(_maxVersions.Maximum, p.BackupMaxVersions));
             _maxAge.Value = Math.Max(_maxAge.Minimum, Math.Min(_maxAge.Maximum, p.BackupMaxAgeDays));
             UpdateBackupControls();
+            UpdateSourceMode();
         }
 
         private SyncProfile ReadProfile()
         {
             SyncProfile p = _original.Clone();
             p.Name = _name.Text.Trim();
-            p.LeftPath = _left.Text.Trim();
+            p.LeftSources = new List<SourceFolder>();
+            if (_multiSource.Checked)
+            {
+                p.LeftPath = string.Empty;
+                foreach (DataGridViewRow row in _sources.Rows)
+                    p.LeftSources.Add(new SourceFolder(
+                        Convert.ToString(row.Cells[0].Value), (Convert.ToString(row.Cells[1].Value) ?? string.Empty).Trim()));
+            }
+            else
+            {
+                p.LeftPath = _left.Text.Trim();
+            }
             p.RightPath = _right.Text.Trim();
 
             // Passwords are stored encrypted (Windows DPAPI). A blank box keeps the stored one; clearing the
@@ -273,6 +422,14 @@ namespace Sync2.App
 
         private void OnOkClick(object sender, EventArgs e)
         {
+            _sources.EndEdit();
+            if (_multiSource.Checked && _sources.Rows.Count == 0)
+            {
+                MessageBox.Show(this, "Add at least one source folder.", "Please fix the profile",
+                                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
             SyncProfile candidate = ReadProfile();
             System.Collections.Generic.IList<string> problems = candidate.Validate();
             if (problems.Count > 0)

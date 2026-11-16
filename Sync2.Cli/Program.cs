@@ -89,7 +89,7 @@ namespace Sync2.Cli
             }
 
             foreach (SyncProfile p in data.Profiles)
-                Console.WriteLine("{0}  [{1}]  {2} <-> {3}  ({4})", p.Name, p.Id, p.LeftPath, p.RightPath, p.Mode);
+                Console.WriteLine("{0}  [{1}]  {2} <-> {3}  ({4})", p.Name, p.Id, p.DescribeLeft(), p.RightPath, p.Mode);
             return ExitOk;
         }
 

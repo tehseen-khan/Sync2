@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using Sync2.Core.Backups;
 using Sync2.Core.Comparison;
 using Sync2.Core.Models;
@@ -9,7 +10,11 @@ using Sync2.Core.Scanning;
 
 namespace Sync2.Core.Profiles
 {
-    /// <summary>Everything needed to run one folder pair: paths, mode, comparison, filters and backup settings.</summary>
+    /// <summary>
+    /// Everything needed to run one folder pair, or one multi-source backup: paths, mode, comparison, filters and
+    /// backup settings. With <see cref="LeftSources"/> filled, the left side consists of several source folders that
+    /// are mirrored into one sub-folder each below <see cref="RightPath"/> (the destination).
+    /// </summary>
     public sealed class SyncProfile
     {
         public SyncProfile()
@@ -18,6 +23,7 @@ namespace Sync2.Core.Profiles
             Name = string.Empty;
             LeftPath = string.Empty;
             RightPath = string.Empty;
+            LeftSources = new List<SourceFolder>();
             Mode = SyncMode.Mirror;
             CompareMethod = CompareMethod.TimeAndSize;
             TimeToleranceSeconds = 2;
@@ -37,8 +43,18 @@ namespace Sync2.Core.Profiles
         public string Id { get; set; }
 
         public string Name { get; set; }
+
+        /// <summary>The left folder of a classic two-folder profile (ignored when <see cref="LeftSources"/> is used).</summary>
         public string LeftPath { get; set; }
+
+        /// <summary>The right folder, or the destination of a multi-source backup.</summary>
         public string RightPath { get; set; }
+
+        /// <summary>
+        /// Source folders of a multi-source backup (left is master). Empty = classic profile with one left folder.
+        /// </summary>
+        public List<SourceFolder> LeftSources { get; set; }
+
         public SyncMode Mode { get; set; }
         public CompareMethod CompareMethod { get; set; }
         public int TimeToleranceSeconds { get; set; }
@@ -53,7 +69,7 @@ namespace Sync2.Core.Profiles
         public bool BackupEnabled { get; set; }
         public string BackupRoot { get; set; }
 
-        /// <summary>Optional login for a network share on the left side (DOMAIN\user). Used for UNC paths only.</summary>
+        /// <summary>Optional login for network shares on the left side (DOMAIN\user). Used for UNC paths only.</summary>
         public string LeftUser { get; set; }
 
         /// <summary>Password for <see cref="LeftUser"/>, DPAPI-encrypted (see <see cref="CredentialProtector"/>).</summary>
@@ -68,9 +84,32 @@ namespace Sync2.Core.Profiles
         /// <summary>Delete backup versions older than this many days; 0 = never.</summary>
         public int BackupMaxAgeDays { get; set; }
 
+        public bool IsMultiSource
+        {
+            get { return LeftSources != null && LeftSources.Count > 0; }
+        }
+
+        /// <summary>The configured left folder(s), whichever kind of profile this is.</summary>
+        public IList<string> LeftFolderPaths()
+        {
+            if (IsMultiSource)
+                return LeftSources.Select(s => s.FolderPath).ToList();
+            return new List<string> { LeftPath };
+        }
+
+        /// <summary>Short text for lists and headers.</summary>
+        public string DescribeLeft()
+        {
+            if (!IsMultiSource)
+                return LeftPath;
+            return LeftSources.Count + " source folders (" + string.Join(", ", LeftSources.Select(s => s.Name)) + ")";
+        }
+
         public SyncProfile Clone()
         {
-            return (SyncProfile)MemberwiseClone();
+            SyncProfile copy = (SyncProfile)MemberwiseClone();
+            copy.LeftSources = (LeftSources ?? new List<SourceFolder>()).Select(s => s.Clone()).ToList();
+            return copy;
         }
 
         public BackupRetention CreateRetention()
@@ -92,6 +131,7 @@ namespace Sync2.Core.Profiles
             return options;
         }
 
+        /// <summary>Scan options for the left side (and for both sides of a classic profile).</summary>
         public ScanOptions CreateScanOptions()
         {
             ScanOptions options = new ScanOptions();
@@ -109,6 +149,21 @@ namespace Sync2.Core.Profiles
             return options;
         }
 
+        /// <summary>
+        /// Scan options for the right side. For a multi-source backup only the sub-folders named after the sources are
+        /// scanned, so other content in the destination is neither compared nor deleted.
+        /// </summary>
+        public ScanOptions CreateRightScanOptions()
+        {
+            ScanOptions options = CreateScanOptions();
+            if (IsMultiSource)
+            {
+                foreach (SourceFolder source in LeftSources)
+                    options.TopLevelFolders.Add(source.Name);
+            }
+            return options;
+        }
+
         /// <summary>Returns user-readable problems; an empty list means the profile can be run.</summary>
         public IList<string> Validate()
         {
@@ -116,60 +171,108 @@ namespace Sync2.Core.Profiles
 
             if (string.IsNullOrWhiteSpace(Name))
                 errors.Add("The profile needs a name.");
-            if (string.IsNullOrWhiteSpace(LeftPath))
-                errors.Add("The left folder is empty.");
-            if (string.IsNullOrWhiteSpace(RightPath))
-                errors.Add("The right folder is empty.");
             if (TimeToleranceSeconds < 0 || TimeToleranceSeconds > 3600)
                 errors.Add("Time tolerance must be between 0 and 3600 seconds.");
             if (BackupMaxVersions < 0 || BackupMaxAgeDays < 0)
                 errors.Add("Backup retention limits cannot be negative.");
 
-            if (!string.IsNullOrWhiteSpace(LeftPath) && !string.IsNullOrWhiteSpace(RightPath))
-            {
-                try
-                {
-                    FolderScanner.ValidateRoots(LeftPath, RightPath);
-                }
-                catch (InvalidOperationException ex)
-                {
-                    errors.Add(ex.Message);
-                }
-                catch (ArgumentException ex)
-                {
-                    errors.Add("Invalid folder path: " + ex.Message);
-                }
-                catch (NotSupportedException ex)
-                {
-                    errors.Add("Invalid folder path: " + ex.Message);
-                }
-            }
+            if (IsMultiSource)
+                ValidateSources(errors);
+            else
+                ValidateFolderPair(errors);
 
-            ValidateLogin("left", LeftPath, LeftUser, LeftPasswordProtected, errors);
-            ValidateLogin("right", RightPath, RightUser, RightPasswordProtected, errors);
+            ValidateLogin("left", LeftFolderPaths(), LeftUser, LeftPasswordProtected, errors);
+            ValidateLogin("right", new List<string> { RightPath }, RightUser, RightPasswordProtected, errors);
 
             if (BackupEnabled)
             {
                 if (string.IsNullOrWhiteSpace(BackupRoot))
-                {
                     errors.Add("Backup is enabled but no backup folder is set.");
-                }
                 else
-                {
                     ValidateBackupRoot(errors);
-                }
             }
 
             return errors;
         }
 
-        private static void ValidateLogin(string side, string path, string user, string protectedPassword,
+        private void ValidateFolderPair(List<string> errors)
+        {
+            if (string.IsNullOrWhiteSpace(LeftPath))
+                errors.Add("The left folder is empty.");
+            if (string.IsNullOrWhiteSpace(RightPath))
+                errors.Add("The right folder is empty.");
+
+            if (!string.IsNullOrWhiteSpace(LeftPath) && !string.IsNullOrWhiteSpace(RightPath))
+            {
+                string problem = CheckNotNested(LeftPath, RightPath);
+                if (problem != null)
+                    errors.Add(problem);
+            }
+        }
+
+        private void ValidateSources(List<string> errors)
+        {
+            if (Mode != SyncMode.Mirror && Mode != SyncMode.Update)
+                errors.Add("Backing up several source folders needs Mirror or Update mode (the left side is the master).");
+
+            if (string.IsNullOrWhiteSpace(RightPath))
+                errors.Add("The destination folder is empty.");
+
+            HashSet<string> names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (SourceFolder source in LeftSources)
+            {
+                if (string.IsNullOrWhiteSpace(source.FolderPath))
+                    errors.Add("A source folder path is empty.");
+                if (!SourceFolder.IsValidName(source.Name))
+                    errors.Add("\"" + source.Name + "\" is not a valid destination folder name (source: " + source.FolderPath + ").");
+                else if (!names.Add(source.Name))
+                    errors.Add("Two source folders use the destination name \"" + source.Name + "\"; give them different names.");
+            }
+
+            List<SourceFolder> usable = LeftSources.Where(s => !string.IsNullOrWhiteSpace(s.FolderPath)).ToList();
+            for (int i = 0; i < usable.Count; i++)
+            {
+                for (int j = i + 1; j < usable.Count; j++)
+                {
+                    string problem = CheckNotNested(usable[i].FolderPath, usable[j].FolderPath);
+                    if (problem != null)
+                        errors.Add("Source folders overlap: " + usable[i].FolderPath + " and " + usable[j].FolderPath);
+                }
+
+                if (!string.IsNullOrWhiteSpace(RightPath) && CheckNotNested(usable[i].FolderPath, RightPath) != null)
+                    errors.Add("A source folder and the destination overlap: " + usable[i].FolderPath + " and " + RightPath);
+            }
+        }
+
+        /// <summary>Returns a message when the folders are equal or one contains the other, otherwise null.</summary>
+        private static string CheckNotNested(string first, string second)
+        {
+            try
+            {
+                FolderScanner.ValidateRoots(first, second);
+                return null;
+            }
+            catch (InvalidOperationException ex)
+            {
+                return ex.Message;
+            }
+            catch (ArgumentException ex)
+            {
+                return "Invalid folder path: " + ex.Message;
+            }
+            catch (NotSupportedException ex)
+            {
+                return "Invalid folder path: " + ex.Message;
+            }
+        }
+
+        private static void ValidateLogin(string side, IEnumerable<string> paths, string user, string protectedPassword,
                                           List<string> errors)
         {
             if (string.IsNullOrWhiteSpace(user))
                 return;
 
-            if (!NetworkConnection.IsUncPath(path))
+            if (!paths.Any(NetworkConnection.IsUncPath))
                 errors.Add("The " + side + " login is only used for network paths (\\\\server\\share\\...).");
             if (string.IsNullOrEmpty(protectedPassword))
                 errors.Add("The " + side + " login needs a password.");
@@ -180,7 +283,11 @@ namespace Sync2.Core.Profiles
             try
             {
                 string backup = Path.GetFullPath(BackupRoot).TrimEnd('\\');
-                foreach (string root in new[] { LeftPath, RightPath })
+
+                List<string> roots = LeftFolderPaths().ToList();
+                roots.Add(RightPath);
+
+                foreach (string root in roots)
                 {
                     if (string.IsNullOrWhiteSpace(root))
                         continue;

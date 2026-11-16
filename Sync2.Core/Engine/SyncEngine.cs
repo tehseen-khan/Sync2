@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Sync2.Core.Backups;
@@ -108,8 +109,22 @@ namespace Sync2.Core.Engine
                                                     p.Side == ScanSide.Left ? "left" : "right", p.ItemsFound, p.CurrentDirectory));
                 });
 
-                ScanPair pair = await scanner.ScanBothAsync(snapshotOfProfile.LeftPath, snapshotOfProfile.RightPath,
-                                                            scanProgress, cancellationToken).ConfigureAwait(false);
+                ScanResult leftScan;
+                ScanResult rightScan;
+                if (snapshotOfProfile.IsMultiSource)
+                {
+                    ScanPair multiPair = await ScanMultiSourceAsync(snapshotOfProfile, scanProgress, cancellationToken)
+                        .ConfigureAwait(false);
+                    leftScan = multiPair.Left;
+                    rightScan = multiPair.Right;
+                }
+                else
+                {
+                    ScanPair pair = await scanner.ScanBothAsync(snapshotOfProfile.LeftPath, snapshotOfProfile.RightPath,
+                                                                scanProgress, cancellationToken).ConfigureAwait(false);
+                    leftScan = pair.Left;
+                    rightScan = pair.Right;
+                }
 
                 CallbackProgress<CompareProgress> compareProgress = new CallbackProgress<CompareProgress>(p =>
                 {
@@ -121,14 +136,14 @@ namespace Sync2.Core.Engine
                     status.Report("Comparing...");
 
                 IReadOnlyList<DiffItem> diffs = await Task.Run(
-                    () => new FolderComparer(compareOptions, null).Compare(pair.Left, pair.Right, compareProgress, cancellationToken),
+                    () => new FolderComparer(compareOptions, null).Compare(leftScan, rightScan, compareProgress, cancellationToken),
                     cancellationToken).ConfigureAwait(false);
 
                 SyncSnapshot snapshot = await Task.Run(() => _stateStore.Load(snapshotOfProfile.Id)).ConfigureAwait(false);
                 SyncPlan plan = new SyncPlanner(compareOptions).CreatePlan(diffs, snapshotOfProfile.Mode, snapshot);
 
-                List<string> scanErrors = new List<string>(pair.Left.Errors);
-                scanErrors.AddRange(pair.Right.Errors);
+                List<string> scanErrors = new List<string>(leftScan.Errors);
+                scanErrors.AddRange(rightScan.Errors);
 
                 return new ComparisonSession(snapshotOfProfile, scanErrors, diffs, plan, snapshot, compareOptions);
             }
@@ -146,7 +161,10 @@ namespace Sync2.Core.Engine
             if (session == null) throw new ArgumentNullException(nameof(session));
 
             SyncProfile profile = session.Profile;
-            ExecutorOptions options = new ExecutorOptions(profile.LeftPath, profile.RightPath);
+            string leftRoot = profile.IsMultiSource ? profile.LeftSources[0].FolderPath : profile.LeftPath;
+            ExecutorOptions options = new ExecutorOptions(leftRoot, profile.RightPath);
+            if (profile.IsMultiSource)
+                options.LeftRoots = RootSet.Multi(profile.LeftSources);
             options.CompareOptions = session.CompareOptions;
             options.DryRun = dryRun;
             options.Log = log;
@@ -160,6 +178,9 @@ namespace Sync2.Core.Engine
 
             using (NetworkSession network = await Task.Run(() => NetworkSession.Open(profile)).ConfigureAwait(false))
             {
+                if (profile.IsMultiSource && !dryRun)
+                    EnsureDestinationExists(profile.RightPath);
+
                 ExecutionReport report = await new SyncExecutor()
                     .ExecuteAsync(session.Plan, options, progress, cancellationToken).ConfigureAwait(false);
 
@@ -181,6 +202,59 @@ namespace Sync2.Core.Engine
 
                 return report;
             }
+        }
+
+        /// <summary>
+        /// Multi-source scan: every source into one prefixed tree on the left, the destination (restricted to the
+        /// source-named sub-folders) on the right. A destination that does not exist yet counts as empty, provided
+        /// its parent exists; a missing source folder fails the whole scan.
+        /// </summary>
+        private static async Task<ScanPair> ScanMultiSourceAsync(SyncProfile profile, IProgress<ScanProgress> progress,
+                                                                 CancellationToken cancellationToken)
+        {
+            FolderScanner leftScanner = new FolderScanner(profile.CreateScanOptions());
+            FolderScanner rightScanner = new FolderScanner(profile.CreateRightScanOptions());
+
+            Task<ScanResult> leftTask = Task.Run(
+                () => leftScanner.ScanSources(profile.LeftSources, ScanSide.Left, progress, cancellationToken),
+                cancellationToken);
+
+            Task<ScanResult> rightTask;
+            if (Directory.Exists(profile.RightPath))
+            {
+                rightTask = Task.Run(
+                    () => rightScanner.Scan(profile.RightPath, ScanSide.Right, progress, cancellationToken),
+                    cancellationToken);
+            }
+            else if (DestinationParentExists(profile.RightPath))
+            {
+                rightTask = Task.FromResult(new ScanResult(
+                    profile.RightPath, new Dictionary<string, FileEntry>(), new List<string>()));
+            }
+            else
+            {
+                throw new DirectoryNotFoundException(
+                    "The destination folder and its parent folder do not exist (drive not connected?): " + profile.RightPath);
+            }
+
+            await Task.WhenAll(leftTask, rightTask).ConfigureAwait(false);
+            return new ScanPair(leftTask.Result, rightTask.Result);
+        }
+
+        private static bool DestinationParentExists(string destination)
+        {
+            string parent = Path.GetDirectoryName(destination.TrimEnd('\\'));
+            return !string.IsNullOrEmpty(parent) && Directory.Exists(parent);
+        }
+
+        private static void EnsureDestinationExists(string destination)
+        {
+            if (Directory.Exists(destination))
+                return;
+            if (!DestinationParentExists(destination))
+                throw new DirectoryNotFoundException(
+                    "The destination folder and its parent folder do not exist (drive not connected?): " + destination);
+            Directory.CreateDirectory(destination);
         }
 
         /// <summary>Deletes the stored sync history of a profile (the next two-way run starts as a first sync).</summary>

@@ -1,6 +1,7 @@
 using System;
 using Sync2.Core.Backups;
 using Sync2.Core.Comparison;
+using Sync2.Core.Scanning;
 
 namespace Sync2.Core.Execution
 {
@@ -13,6 +14,7 @@ namespace Sync2.Core.Execution
 
             LeftRoot = leftRoot;
             RightRoot = rightRoot;
+            LeftRoots = RootSet.Single(leftRoot);
             CompareOptions = new CompareOptions();
             MaxRetries = 3;
             RetryDelay = TimeSpan.FromMilliseconds(500);
@@ -20,8 +22,16 @@ namespace Sync2.Core.Execution
             VerifyUnchanged = true;
         }
 
+        /// <summary>Left folder (for a multi-source backup: any source folder; only used for disk-space checks).</summary>
         public string LeftRoot { get; }
+
         public string RightRoot { get; }
+
+        /// <summary>
+        /// How relative paths map to real left-side files. Defaults to <see cref="LeftRoot"/>; set a multi root for
+        /// a multi-source backup.
+        /// </summary>
+        public RootSet LeftRoots { get; set; }
 
         /// <summary>
         /// Where overwritten and deleted files go. When null, overwritten files are replaced and deleted

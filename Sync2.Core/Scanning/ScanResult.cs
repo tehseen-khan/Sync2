@@ -24,15 +24,20 @@ namespace Sync2.Core.Scanning
         public string CurrentDirectory { get; }
     }
 
-    /// <summary>Everything found under one root, keyed by relative path (case-insensitive).</summary>
+    /// <summary>Everything found under one root (or one set of source folders), keyed by relative path (case-insensitive).</summary>
     public sealed class ScanResult
     {
         public ScanResult(string rootPath, IDictionary<string, FileEntry> entries, IList<string> errors)
+            : this(RootSet.Single(rootPath), entries, errors)
         {
-            if (rootPath == null) throw new ArgumentNullException(nameof(rootPath));
+        }
+
+        public ScanResult(RootSet roots, IDictionary<string, FileEntry> entries, IList<string> errors)
+        {
+            if (roots == null) throw new ArgumentNullException(nameof(roots));
             if (entries == null) throw new ArgumentNullException(nameof(entries));
 
-            RootPath = rootPath;
+            Roots = roots;
 
             // Avoid copying large scans when the dictionary already uses the required comparer.
             Dictionary<string, FileEntry> dict = entries as Dictionary<string, FileEntry>;
@@ -43,7 +48,14 @@ namespace Sync2.Core.Scanning
             Errors = new List<string>(errors ?? new List<string>()).AsReadOnly();
         }
 
-        public string RootPath { get; }
+        /// <summary>Maps relative paths to real files; use this instead of combining paths by hand.</summary>
+        public RootSet Roots { get; }
+
+        /// <summary>The root folder, or a description of the source folders for a multi-source scan.</summary>
+        public string RootPath
+        {
+            get { return Roots.Description; }
+        }
 
         public IReadOnlyDictionary<string, FileEntry> Entries { get; }
 

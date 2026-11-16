@@ -9,6 +9,7 @@ namespace Sync2.Core.Engine
     public sealed class NetworkSession : IDisposable
     {
         private readonly List<NetworkConnection> _connections = new List<NetworkConnection>();
+        private readonly HashSet<string> _connectedShares = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         private NetworkSession()
         {
@@ -21,7 +22,8 @@ namespace Sync2.Core.Engine
             NetworkSession session = new NetworkSession();
             try
             {
-                session.AddIfConfigured(profile.LeftPath, profile.LeftUser, profile.LeftPasswordProtected);
+                foreach (string leftPath in profile.LeftFolderPaths())
+                    session.AddIfConfigured(leftPath, profile.LeftUser, profile.LeftPasswordProtected);
                 session.AddIfConfigured(profile.RightPath, profile.RightUser, profile.RightPasswordProtected);
                 return session;
             }
@@ -37,6 +39,11 @@ namespace Sync2.Core.Engine
             if (string.IsNullOrWhiteSpace(userName) || !NetworkConnection.IsUncPath(path))
                 return;
 
+            // Several sources on the same share need only one connection.
+            string share = NetworkConnection.GetShareRoot(path);
+            if (share == null || !_connectedShares.Add(share))
+                return;
+
             string password = CredentialProtector.Unprotect(protectedPassword);
             _connections.Add(NetworkConnection.Connect(path, userName.Trim(), password));
         }
@@ -46,6 +53,7 @@ namespace Sync2.Core.Engine
             foreach (NetworkConnection connection in _connections)
                 connection.Dispose();
             _connections.Clear();
+            _connectedShares.Clear();
         }
     }
 }

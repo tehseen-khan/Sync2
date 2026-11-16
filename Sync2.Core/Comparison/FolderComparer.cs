@@ -103,8 +103,8 @@ namespace Sync2.Core.Comparison
 
                 try
                 {
-                    string leftFull = Path.Combine(left.RootPath, leftEntry.RelativePath);
-                    string rightFull = Path.Combine(right.RootPath, rightEntry.RelativePath);
+                    string leftFull = left.Roots.Resolve(leftEntry.RelativePath);
+                    string rightFull = right.Roots.Resolve(rightEntry.RelativePath);
 
                     if (_contentComparer.AreEqual(leftFull, rightFull, cancellationToken))
                         item = new DiffItem(path, leftEntry, rightEntry, DiffType.Equal, null);

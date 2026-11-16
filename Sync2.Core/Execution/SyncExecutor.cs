@@ -277,7 +277,7 @@ namespace Sync2.Core.Execution
 
         private static string LeftPath(ExecutorOptions o, SyncAction a)
         {
-            return Path.Combine(o.LeftRoot, a.RelativePath);
+            return o.LeftRoots.Resolve(a.RelativePath);
         }
 
         private static string RightPath(ExecutorOptions o, SyncAction a)
