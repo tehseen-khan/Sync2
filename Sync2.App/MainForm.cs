@@ -36,6 +36,10 @@ namespace Sync2.App
         {
             public DiffItem Item;
             public SyncAction Action; // null for equal items
+            public FolderGroup Group; // set on the root row of a whole-folder group
+            public GridRow GroupRoot; // set on rows hidden inside a group
+            public int CacheVersion = -1;
+            public bool CacheChecked;
         }
 
         private sealed class FilterButton
@@ -80,6 +84,10 @@ namespace Sync2.App
             new Dictionary<SyncActionType, ToolStripMenuItem>();
         private readonly System.Windows.Forms.Timer _filterTimer = new System.Windows.Forms.Timer();
         private bool _updatingFilters;
+        private ToolStripButton _btnGroupFolders;
+        private bool _groupingActive;
+        private int _stateVersion;
+        private readonly HashSet<string> _expandedRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private ToolStrip _toolbar;
         private ToolStrip _filterBar;
         private Label _pathsLabel;
@@ -225,6 +233,15 @@ namespace Sync2.App
             AddFilter(bar, "Conflicts", true, DiffType.Conflict, DiffType.Error);
             AddFilter(bar, "Equal", false, DiffType.Equal);
 
+            bar.Items.Add(new ToolStripSeparator());
+            _btnGroupFolders = new ToolStripButton("Group whole folders");
+            _btnGroupFolders.DisplayStyle = ToolStripItemDisplayStyle.Text;
+            _btnGroupFolders.CheckOnClick = true;
+            _btnGroupFolders.Checked = true;
+            _btnGroupFolders.ToolTipText = "Show a folder that exists on only one side as a single row, so the whole folder can be " +
+                                           "checked or unchecked at once. Double-click such a row to expand it.";
+            _btnGroupFolders.CheckedChanged += (s, e) => ApplyFilter();
+            bar.Items.Add(_btnGroupFolders);
             bar.Items.Add(new ToolStripSeparator());
             bar.Items.Add(CreateActionFilterMenu());
             bar.Items.Add(CreateStateFilterMenu());
@@ -452,6 +469,7 @@ namespace Sync2.App
             };
             grid.ColumnHeaderMouseClick += OnHeaderClick;
             grid.CellMouseDown += OnCellMouseDown;
+            grid.CellDoubleClick += OnCellDoubleClick;
             grid.KeyDown += OnGridKeyDown;
 
             _menu = new ContextMenuStrip();
@@ -813,11 +831,25 @@ namespace Sync2.App
                 actions[action.RelativePath] = action;
 
             _allRows = new List<GridRow>(_session.Diffs.Count);
+            Dictionary<string, GridRow> rowsByPath = new Dictionary<string, GridRow>(StringComparer.OrdinalIgnoreCase);
             foreach (DiffItem diff in _session.Diffs)
             {
                 SyncAction action;
                 actions.TryGetValue(diff.RelativePath, out action);
-                _allRows.Add(new GridRow { Item = diff, Action = action });
+                GridRow row = new GridRow { Item = diff, Action = action };
+                _allRows.Add(row);
+                rowsByPath[diff.RelativePath] = row;
+            }
+
+            // Folders that exist on one side only, with uniformly planned content, become one row each.
+            _expandedRoots.Clear();
+            _stateVersion++;
+            foreach (FolderGroup group in FolderGrouping.Build(_session.Diffs, actions))
+            {
+                GridRow rootRow = rowsByPath[group.Root.RelativePath];
+                rootRow.Group = group;
+                foreach (DiffItem member in group.MemberItems)
+                    rowsByPath[member.RelativePath].GroupRoot = rootRow;
             }
 
             UpdateFilterCounts();
@@ -865,8 +897,15 @@ namespace Sync2.App
             }
 
             RowFilter columnFilter = BuildRowFilter();
+
+            // While a path text filter is active every row is shown individually, so nothing hides inside a group.
+            bool grouping = _btnGroupFolders.Checked && string.IsNullOrEmpty(columnFilter.PathContains);
+            _groupingActive = grouping;
+
             _visibleRows = _allRows
-                .Where(r => shown.Contains(r.Item.Type) && columnFilter.Matches(r.Action, r.Item.RelativePath))
+                .Where(r => shown.Contains(r.Item.Type)
+                            && columnFilter.Matches(r.Action, r.Item.RelativePath)
+                            && (!grouping || r.GroupRoot == null || _expandedRoots.Contains(r.GroupRoot.Item.RelativePath)))
                 .ToList();
             _visibleRows.Sort(CompareRows);
 
@@ -885,10 +924,10 @@ namespace Sync2.App
             switch (_sortColumn)
             {
                 case ColLeft:
-                    result = SizeOf(a.Item.Left).CompareTo(SizeOf(b.Item.Left));
+                    result = SizeOfCell(a, true).CompareTo(SizeOfCell(b, true));
                     break;
                 case ColRight:
-                    result = SizeOf(a.Item.Right).CompareTo(SizeOf(b.Item.Right));
+                    result = SizeOfCell(a, false).CompareTo(SizeOfCell(b, false));
                     break;
                 case ColAction:
                     result = ActionOrder(a).CompareTo(ActionOrder(b));
@@ -950,19 +989,19 @@ namespace Sync2.App
             switch (e.ColumnIndex)
             {
                 case ColCheck:
-                    e.Value = row.Action != null && row.Action.Authorized;
+                    e.Value = IsRowChecked(row);
                     break;
                 case ColPath:
-                    e.Value = row.Item.RelativePath + (row.Item.IsDirectory ? "\\" : string.Empty);
+                    e.Value = PathText(row);
                     break;
                 case ColLeft:
-                    e.Value = Describe(row.Item.Left);
+                    e.Value = DescribeCell(row, true);
                     break;
                 case ColAction:
                     e.Value = ActionText(row);
                     break;
                 case ColRight:
-                    e.Value = Describe(row.Item.Right);
+                    e.Value = DescribeCell(row, false);
                     break;
                 case ColDiff:
                     e.Value = DiffText(row.Item.Type);
@@ -982,8 +1021,8 @@ namespace Sync2.App
             if (!IsCheckable(row))
                 return;
 
-            row.Action.Authorized = e.Value is bool && (bool)e.Value;
-            _grid.InvalidateRow(e.RowIndex);
+            SetRowAuthorized(row, e.Value is bool && (bool)e.Value);
+            _grid.Invalidate();
             UpdateSummary();
         }
 
@@ -1014,8 +1053,112 @@ namespace Sync2.App
                     break;
             }
 
-            if (!row.Action.Authorized)
+            if (!IsRowChecked(row))
                 e.CellStyle.ForeColor = Color.DimGray;
+        }
+
+        // ---- Whole-folder groups -------------------------------------------------------------
+
+        private bool IsGroupRoot(GridRow row)
+        {
+            return _groupingActive && row.Group != null;
+        }
+
+        private bool IsExpanded(GridRow row)
+        {
+            return _expandedRoots.Contains(row.Item.RelativePath);
+        }
+
+        private string PathText(GridRow row)
+        {
+            string marker = IsGroupRoot(row) ? (IsExpanded(row) ? "\u25BE " : "\u25B8 ") : string.Empty;
+            return marker + row.Item.RelativePath + (row.Item.IsDirectory ? "\\" : string.Empty);
+        }
+
+        private string DescribeCell(GridRow row, bool left)
+        {
+            FileEntry entry = left ? row.Item.Left : row.Item.Right;
+            if (entry == null)
+                return string.Empty;
+            if (IsGroupRoot(row) && entry.IsDirectory)
+                return string.Format("<folder>  {0:N0} files, {1}", row.Group.FileCount, FormatSize(row.Group.TotalBytes));
+            return Describe(entry);
+        }
+
+        private long SizeOfCell(GridRow row, bool left)
+        {
+            FileEntry entry = left ? row.Item.Left : row.Item.Right;
+            if (entry == null)
+                return -1L;
+            return IsGroupRoot(row) && entry.IsDirectory ? row.Group.TotalBytes : entry.Size;
+        }
+
+        /// <summary>The row's own action, plus every action inside the folder when it is shown as a group.</summary>
+        private IEnumerable<SyncAction> ActionsOf(GridRow row)
+        {
+            if (row.Action == null)
+                yield break;
+
+            yield return row.Action;
+            if (IsGroupRoot(row))
+            {
+                foreach (SyncAction member in row.Group.MemberActions)
+                    yield return member;
+            }
+        }
+
+        /// <summary>A group counts as checked only when its folder and everything inside is checked.</summary>
+        private bool IsRowChecked(GridRow row)
+        {
+            if (row.Action == null)
+                return false;
+            if (!IsGroupRoot(row))
+                return row.Action.Authorized;
+
+            if (row.CacheVersion != _stateVersion)
+            {
+                row.CacheChecked = row.Action.Authorized
+                                   && row.Group.MemberActions.All(a => a.Authorized || a.Type == SyncActionType.None);
+                row.CacheVersion = _stateVersion;
+            }
+            return row.CacheChecked;
+        }
+
+        /// <summary>Checks or unchecks the row; for a whole-folder row this cascades to everything inside.</summary>
+        private void SetRowAuthorized(GridRow row, bool authorized)
+        {
+            foreach (SyncAction action in ActionsOf(row))
+            {
+                if (action.Type != SyncActionType.None)
+                    action.Authorized = authorized;
+            }
+            _stateVersion++;
+        }
+
+        private void ToggleExpanded(GridRow row)
+        {
+            string key = row.Item.RelativePath;
+            if (!_expandedRoots.Remove(key))
+                _expandedRoots.Add(key);
+            ApplyFilter();
+
+            int index = _visibleRows.IndexOf(row);
+            if (index >= 0 && index < _grid.RowCount)
+            {
+                _grid.FirstDisplayedScrollingRowIndex = Math.Max(0, index - 2);
+                _grid.ClearSelection();
+                _grid.CurrentCell = _grid[ColPath, index];
+            }
+        }
+
+        private void OnCellDoubleClick(object sender, DataGridViewCellEventArgs e)
+        {
+            if (e.RowIndex < 0 || e.RowIndex >= _visibleRows.Count || e.ColumnIndex == ColCheck)
+                return;
+
+            GridRow row = _visibleRows[e.RowIndex];
+            if (IsGroupRoot(row))
+                ToggleExpanded(row);
         }
 
         private static bool IsCheckable(GridRow row)
@@ -1065,11 +1208,20 @@ namespace Sync2.App
             }
         }
 
-        private static string DetailsOf(GridRow row)
+        private string DetailsOf(GridRow row)
         {
-            if (row.Action != null && !string.IsNullOrEmpty(row.Action.Reason))
-                return row.Action.Reason;
-            return row.Item.Note ?? string.Empty;
+            string text = row.Action != null && !string.IsNullOrEmpty(row.Action.Reason)
+                ? row.Action.Reason
+                : (row.Item.Note ?? string.Empty);
+
+            if (!IsGroupRoot(row))
+                return text;
+
+            FolderGroup group = row.Group;
+            string summary = string.Format("Whole folder: {0:N0} files, {1:N0} subfolders, {2}{3}",
+                                           group.FileCount, group.FolderCount, FormatSize(group.TotalBytes),
+                                           IsExpanded(row) ? " (expanded)" : " (double-click to expand)");
+            return text.Length == 0 ? summary : summary + "  |  " + text;
         }
 
         internal static string FormatSize(long bytes)
@@ -1123,9 +1275,9 @@ namespace Sync2.App
             if (rows.Count == 0)
                 return;
 
-            bool newValue = !rows[0].Action.Authorized;
+            bool newValue = !IsRowChecked(rows[0]);
             foreach (GridRow row in rows)
-                row.Action.Authorized = newValue;
+                SetRowAuthorized(row, newValue);
 
             _grid.Invalidate();
             UpdateSummary();
@@ -1149,6 +1301,15 @@ namespace Sync2.App
             AddOverrideItem("Delete on right", SyncActionType.DeleteRight, rows);
             _menu.Items.Add(new ToolStripSeparator());
             AddOverrideItem("Do nothing", SyncActionType.None, rows);
+
+            if (rows.Count == 1 && IsGroupRoot(rows[0]))
+            {
+                GridRow groupRow = rows[0];
+                _menu.Items.Add(new ToolStripSeparator());
+                ToolStripMenuItem toggle = new ToolStripMenuItem(IsExpanded(groupRow) ? "Collapse folder" : "Expand folder contents");
+                toggle.Click += (s, ev) => ToggleExpanded(groupRow);
+                _menu.Items.Add(toggle);
+            }
         }
 
         private void AddOverrideItem(string text, SyncActionType type, List<GridRow> rows)
@@ -1158,7 +1319,11 @@ namespace Sync2.App
             item.Click += (s, e) =>
             {
                 foreach (GridRow row in rows)
-                    row.Action.Override(type);
+                {
+                    foreach (SyncAction action in ActionsOf(row))
+                        action.Override(type);
+                }
+                _stateVersion++;
                 _grid.Invalidate();
                 UpdateSummary();
             };
@@ -1174,7 +1339,7 @@ namespace Sync2.App
                 // "Check all" never silently resolves a conflict; the user decides those one by one.
                 if (authorized && row.Action.IsConflict)
                     continue;
-                row.Action.Authorized = authorized;
+                SetRowAuthorized(row, authorized);
             }
             _grid.Invalidate();
             UpdateSummary();

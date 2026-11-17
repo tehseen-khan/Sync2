@@ -29,6 +29,10 @@ Build: open `Sync2.sln` in Visual Studio 2019/2022 (NuGet restore pulls Newtonso
 4. **Review** in the grid: check/uncheck rows, change direction (right-click), filter by difference type and by
    column (planned action, checked/unchecked, path text). "Check all shown" / "Uncheck all shown" act on the filtered
    rows, e.g. filter to the delete actions, uncheck them all, clear the filters and synchronize.
+   A folder that exists on only one side (all new, or all to be deleted) appears as **one row** with its file count and
+   size; checking, unchecking or redirecting that row applies to everything inside. Double-click it (or right-click >
+   Expand folder contents) to see and change individual files; the "Group whole folders" button turns this off. Only
+   folders whose entire content is planned the same way are grouped, so nothing mixed is ever hidden.
 5. **Execute** only the authorized actions. Files are copied to `*.sync2tmp` and renamed into place; the file being
    replaced or deleted is moved to the backup folder first (`Overwritten\` and `Deleted\`, timestamp suffix per run).
    Source/target are re-checked right before each action and skipped if they changed after the comparison.
