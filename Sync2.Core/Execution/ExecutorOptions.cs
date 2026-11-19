@@ -20,6 +20,7 @@ namespace Sync2.Core.Execution
             RetryDelay = TimeSpan.FromMilliseconds(500);
             CheckFreeSpace = true;
             VerifyUnchanged = true;
+            ParallelCopies = 1;
         }
 
         /// <summary>Left folder (for a multi-source backup: any source folder; only used for disk-space checks).</summary>
@@ -41,6 +42,15 @@ namespace Sync2.Core.Execution
 
         /// <summary>Time tolerance used by the "unchanged since comparison" check.</summary>
         public CompareOptions CompareOptions { get; set; }
+
+        /// <summary>
+        /// When no <see cref="Backup"/> is set: send replaced and deleted files to the Recycle Bin instead of removing
+        /// them. Only possible on fixed local drives; the run is refused up front otherwise.
+        /// </summary>
+        public bool UseRecycleBin { get; set; }
+
+        /// <summary>Files copied at the same time (1 = one after another). Only the file-copy phase runs in parallel.</summary>
+        public int ParallelCopies { get; set; }
 
         /// <summary>Simulate: nothing is touched, every action is reported as succeeded.</summary>
         public bool DryRun { get; set; }

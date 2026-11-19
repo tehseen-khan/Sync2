@@ -272,6 +272,8 @@ namespace Sync2.App
             AddActionFilterItem("\u2190  Copy (right to left)", SyncActionType.CopyRightToLeft);
             AddActionFilterItem("Delete on left", SyncActionType.DeleteLeft);
             AddActionFilterItem("Delete on right", SyncActionType.DeleteRight);
+            AddActionFilterItem("Move / rename on right", SyncActionType.MoveOnRight);
+            AddActionFilterItem("Move / rename on left", SyncActionType.MoveOnLeft);
             AddActionFilterItem("No action", SyncActionType.None);
             return _ddAction;
         }
@@ -377,6 +379,8 @@ namespace Sync2.App
                 case SyncActionType.CopyRightToLeft: return "\u2190 copy";
                 case SyncActionType.DeleteLeft: return "delete L";
                 case SyncActionType.DeleteRight: return "delete R";
+                case SyncActionType.MoveOnRight: return "move \u2192";
+                case SyncActionType.MoveOnLeft: return "\u2190 move";
                 default: return "no action";
             }
         }
@@ -558,7 +562,7 @@ namespace Sync2.App
                 : string.Format("{0}: {1}    {2}: {3}    Mode: {4}    Backup: {5}",
                                 profile.IsMultiSource ? "Sources" : "Left", profile.DescribeLeft(),
                                 profile.IsMultiSource ? "Destination" : "Right", profile.RightPath, profile.Mode,
-                                profile.BackupEnabled ? profile.BackupRoot : "OFF (deletions are permanent)");
+                                profile.BackupEnabled ? profile.BackupRoot : (profile.UseRecycleBin ? "Recycle Bin" : "OFF (deletions are permanent)"));
             RefreshButtons();
         }
 
@@ -760,6 +764,7 @@ namespace Sync2.App
             text.AppendLine(string.Format("  Copy right \u2192 left: {0:N0}", summary.CopyToLeft));
             text.AppendLine(string.Format("  Delete on left: {0:N0}", summary.DeleteLeft));
             text.AppendLine(string.Format("  Delete on right: {0:N0}", summary.DeleteRight));
+            text.AppendLine(string.Format("  Move/rename (no data copied): {0:N0}", summary.Moves));
             text.AppendLine(string.Format("  Existing files replaced: {0:N0}", summary.Overwrites));
             text.AppendLine(string.Format("  Data to copy: {0}", FormatSize(summary.BytesToCopy)));
             text.AppendLine();
@@ -767,6 +772,8 @@ namespace Sync2.App
             SyncProfile profile = _session.Profile;
             if (profile.BackupEnabled)
                 text.AppendLine("Replaced and deleted files are moved to:\r\n" + profile.BackupRoot);
+            else if (profile.UseRecycleBin)
+                text.AppendLine("Replaced and deleted files are moved to the Recycle Bin.");
             else
                 text.AppendLine("WARNING: no backup folder is configured. Replaced and deleted files are removed PERMANENTLY.");
 
@@ -779,7 +786,7 @@ namespace Sync2.App
             text.AppendLine();
             text.Append("Continue?");
 
-            bool risky = !profile.BackupEnabled && (summary.DeleteLeft + summary.DeleteRight + summary.Overwrites) > 0;
+            bool risky = !profile.BackupEnabled && !profile.UseRecycleBin && (summary.DeleteLeft + summary.DeleteRight + summary.Overwrites) > 0;
             return MessageBox.Show(this, text.ToString(), "Synchronize",
                                    MessageBoxButtons.YesNo, risky ? MessageBoxIcon.Warning : MessageBoxIcon.Question,
                                    MessageBoxDefaultButton.Button2) == DialogResult.Yes;
@@ -831,9 +838,15 @@ namespace Sync2.App
                 actions[action.RelativePath] = action;
 
             _allRows = new List<GridRow>(_session.Diffs.Count);
+            List<DiffItem> shownDiffs = new List<DiffItem>(_session.Diffs.Count);
             Dictionary<string, GridRow> rowsByPath = new Dictionary<string, GridRow>(StringComparer.OrdinalIgnoreCase);
             foreach (DiffItem diff in _session.Diffs)
             {
+                // Items covered by a move action (the old path, the contents of a moved folder) have no row of their own.
+                if (_session.Plan.MergedPaths.Contains(diff.RelativePath))
+                    continue;
+
+                shownDiffs.Add(diff);
                 SyncAction action;
                 actions.TryGetValue(diff.RelativePath, out action);
                 GridRow row = new GridRow { Item = diff, Action = action };
@@ -844,7 +857,7 @@ namespace Sync2.App
             // Folders that exist on one side only, with uniformly planned content, become one row each.
             _expandedRoots.Clear();
             _stateVersion++;
-            foreach (FolderGroup group in FolderGrouping.Build(_session.Diffs, actions))
+            foreach (FolderGroup group in FolderGrouping.Build(shownDiffs, actions))
             {
                 GridRow rootRow = rowsByPath[group.Root.RelativePath];
                 rootRow.Group = group;
@@ -1043,6 +1056,10 @@ namespace Sync2.App
                 case SyncActionType.CopyRightToLeft:
                     e.CellStyle.BackColor = Color.FromArgb(228, 238, 252);
                     break;
+                case SyncActionType.MoveOnLeft:
+                case SyncActionType.MoveOnRight:
+                    e.CellStyle.BackColor = Color.FromArgb(240, 234, 252);
+                    break;
                 case SyncActionType.DeleteLeft:
                 case SyncActionType.DeleteRight:
                     e.CellStyle.BackColor = Color.FromArgb(252, 230, 230);
@@ -1079,7 +1096,12 @@ namespace Sync2.App
         {
             FileEntry entry = left ? row.Item.Left : row.Item.Right;
             if (entry == null)
+            {
+                // A move row: the side without an entry at the new path holds the item at its old path.
+                if (row.Action != null && row.Action.IsMovePlanned)
+                    return "was: " + row.Action.MoveFrom.RelativePath + (row.Action.MoveFrom.IsDirectory ? "\\" : string.Empty);
                 return string.Empty;
+            }
             if (IsGroupRoot(row) && entry.IsDirectory)
                 return string.Format("<folder>  {0:N0} files, {1}", row.Group.FileCount, FormatSize(row.Group.TotalBytes));
             return Describe(entry);
@@ -1189,6 +1211,10 @@ namespace Sync2.App
                     return "Delete left";
                 case SyncActionType.DeleteRight:
                     return "Delete right";
+                case SyncActionType.MoveOnRight:
+                    return "Move  \u2192";
+                case SyncActionType.MoveOnLeft:
+                    return "\u2190  Move";
                 default:
                     return "\u2013";
             }
@@ -1315,7 +1341,7 @@ namespace Sync2.App
         private void AddOverrideItem(string text, SyncActionType type, List<GridRow> rows)
         {
             ToolStripMenuItem item = new ToolStripMenuItem(text);
-            item.Enabled = rows.All(r => SyncAction.GetAllowedTypes(r.Item).Contains(type));
+            item.Enabled = rows.All(r => r.Action != null && r.Action.AllowedTypes().Contains(type));
             item.Click += (s, e) =>
             {
                 foreach (GridRow row in rows)
@@ -1393,8 +1419,8 @@ namespace Sync2.App
 
             PlanSummary s = _session.Plan.GetSummary();
             _summaryLabel.Text = string.Format(
-                "\u2192 {0:N0}   \u2190 {1:N0}   delete L {2:N0}   delete R {3:N0}   {4}   conflicts {5:N0}",
-                s.CopyToRight, s.CopyToLeft, s.DeleteLeft, s.DeleteRight, FormatSize(s.BytesToCopy), s.UnresolvedConflicts);
+                "\u2192 {0:N0}   \u2190 {1:N0}   delete L {2:N0}   delete R {3:N0}   moves {4:N0}   {5}   conflicts {6:N0}",
+                s.CopyToRight, s.CopyToLeft, s.DeleteLeft, s.DeleteRight, s.Moves, FormatSize(s.BytesToCopy), s.UnresolvedConflicts);
             RefreshButtons();
         }
 

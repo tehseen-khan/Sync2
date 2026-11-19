@@ -37,6 +37,46 @@ Build: open `Sync2.sln` in Visual Studio 2019/2022 (NuGet restore pulls Newtonso
    replaced or deleted is moved to the backup folder first (`Overwritten\` and `Deleted\`, timestamp suffix per run).
    Source/target are re-checked right before each action and skipped if they changed after the comparison.
 
+## Moves and renames
+
+With "Detect moved and renamed files/folders" (on by default) an item that appears at a new path on one side is not
+treated as "delete + copy": the move is replayed as a rename on the other side, so no data is transferred. It is shown
+as one row ("Move \u2192" / "\u2190 Move") whose other column says `was: old\path`; a folder whose whole content moved
+together is one folder move.
+
+* An item counts as moved when a file that exists only on one side and one that exists only on the other have the
+  same size and modification time. A unique match with the same file name is trusted; a rename, or several look-alikes,
+  is confirmed by comparing the content first. Empty files are never matched.
+* **Mirror**: the left layout wins; moves are replayed on the right.
+* **Update and both two-way modes** need the history of the last sync to prove which side moved (without it nothing is
+  detected). Update only ever changes the right side; the two-way modes replay a right-side move on the left.
+* A file that was moved *and* edited is not recognized (it looks like a delete plus a new file).
+* Uncheck the row to leave both paths alone. Moves cannot be turned into copies by the right-click menu.
+
+## Update mode and the sync history
+
+Update copies new and changed files from left to right and never deletes. Once a profile has a sync history it uses it:
+a file you deleted from the backup is **not copied again** unless it changed on the left since; a deletion on the left
+is not propagated; an edit on the left is copied even when the right copy has a later timestamp. A file changed on both
+sides since the last sync is a conflict. Without a history (first run) the current state decides.
+
+## Dynamic folder paths
+
+Folder paths (including the backup folder) may contain `%date%`, `%time%`, `%timestamp%`, `%year%`, `%month%`,
+`%day%`, `%hour%`, `%min%`, `%sec%`, `%weekday%`, environment variables such as `%UserProfile%`, and a leading
+`[VolumeLabel]` that finds a drive by its label whatever letter it got: `[BACKUP-USB]\Docs\%year%`. A label that is
+not connected (or used by several drives) stops the run with a clear message. Paths are resolved once per run. The
+sync history belongs to the profile, so a path that changes every day (`%date%`) is only sensible for Mirror/Update
+into a fresh folder.
+
+## Replaced and deleted files, parallel copies
+
+For each profile choose what happens to files that are replaced or deleted: moved to the **backup folder** (versions kept,
+retention rules), moved to the **Recycle Bin** (fixed local drives only; a run that would need the bin on a network
+share or removable drive is refused before anything is changed), or **deleted permanently**.
+"Parallel file copies" (1-16) copies several files at the same time, which helps on network shares with high latency;
+moves, folder creation and deletions stay sequential, and Recycle Bin or backup handling works in parallel too.
+
 ## Backing up several folders into one destination
 
 A profile can use **several source folders** instead of one left folder (tick "Back up several source folders" in

@@ -64,7 +64,8 @@ namespace Sync2.Core.Tests
 
         private Outcome Run(SyncMode mode, SyncSnapshot snapshot = null, bool dryRun = false,
                             Action<SyncPlan> afterPlanning = null, bool useBackup = true,
-                            CancellationToken token = default(CancellationToken))
+                            CancellationToken token = default(CancellationToken),
+                            bool detectMoves = false, int parallelCopies = 1, bool useRecycleBin = false)
         {
             CompareOptions compareOptions = new CompareOptions();
             FolderScanner scanner = new FolderScanner(new ScanOptions());
@@ -72,7 +73,16 @@ namespace Sync2.Core.Tests
             ScanResult right = scanner.Scan(_right, ScanSide.Right, null, CancellationToken.None);
 
             IReadOnlyList<DiffItem> diffs = new FolderComparer(compareOptions, null).Compare(left, right);
-            SyncPlan plan = new SyncPlanner(compareOptions).CreatePlan(diffs, mode, snapshot);
+            MoveDetectionOptions moveOptions = null;
+            if (detectMoves)
+            {
+                moveOptions = new MoveDetectionOptions();
+                moveOptions.Enabled = true;
+                moveOptions.ContentVerifier = (l, r) =>
+                    new StreamContentComparer().AreEqual(left.Roots.Resolve(l), right.Roots.Resolve(r), CancellationToken.None);
+            }
+
+            SyncPlan plan = new SyncPlanner(compareOptions).CreatePlan(diffs, mode, snapshot, moveOptions);
             if (afterPlanning != null)
                 afterPlanning(plan);
 
@@ -80,6 +90,8 @@ namespace Sync2.Core.Tests
             options.DryRun = dryRun;
             options.MaxRetries = 1;
             options.RetryDelay = TimeSpan.FromMilliseconds(1);
+            options.ParallelCopies = parallelCopies;
+            options.UseRecycleBin = useRecycleBin;
             if (useBackup)
                 options.Backup = new BackupManager(_backup, BackupStamp);
 
@@ -336,6 +348,191 @@ namespace Sync2.Core.Tests
 
             Assert.That(File.ReadAllText(Path.Combine(_right, "l.txt")), Is.EqualTo("from left"));
             Assert.That(File.ReadAllText(Path.Combine(_left, "r.txt")), Is.EqualTo("from right"));
+        }
+
+        // ---- moves, history-based update, parallel copies, Recycle Bin ----------------------------
+
+        [Test]
+        public void Mirror_FileMove_IsReplayedAsRename_WithoutCopyingData()
+        {
+            Write(_left, "a\\x.doc", "document", T0);
+            Write(_left, "a\\keep.txt", "keep", T0);
+            Run(SyncMode.Mirror);
+
+            Directory.CreateDirectory(Path.Combine(_left, "b"));
+            File.Move(Path.Combine(_left, "a", "x.doc"), Path.Combine(_left, "b", "x.doc"));
+
+            Outcome outcome = Run(SyncMode.Mirror, detectMoves: true);
+
+            Assert.That(outcome.Plan.Actions.Any(a => a.IsMove), Is.True);
+            Assert.That(File.ReadAllText(Path.Combine(_right, "b", "x.doc")), Is.EqualTo("document"));
+            Assert.That(File.Exists(Path.Combine(_right, "a", "x.doc")), Is.False);
+            Assert.That(File.Exists(Path.Combine(_right, "a", "keep.txt")), Is.True);
+            Assert.That(outcome.Report.BytesCopied, Is.EqualTo(0));
+            Assert.That(outcome.Report.Failed, Is.EqualTo(0));
+            Assert.That(Directory.Exists(Path.Combine(_backup, "Deleted")), Is.False, "nothing was deleted");
+        }
+
+        [Test]
+        public void Mirror_FolderRename_IsOneMove_AndKeepsContents()
+        {
+            Write(_left, "Photos\\1.jpg", "one", T0);
+            Write(_left, "Photos\\sub\\2.jpg", "two!", T0);
+            Run(SyncMode.Mirror);
+
+            Directory.Move(Path.Combine(_left, "Photos"), Path.Combine(_left, "Pictures"));
+
+            Outcome outcome = Run(SyncMode.Mirror, detectMoves: true);
+
+            Assert.That(outcome.Plan.Actions.Count, Is.EqualTo(1));
+            Assert.That(outcome.Report.Succeeded, Is.EqualTo(1));
+            Assert.That(outcome.Report.BytesCopied, Is.EqualTo(0));
+            Assert.That(File.ReadAllText(Path.Combine(_right, "Pictures", "sub", "2.jpg")), Is.EqualTo("two!"));
+            Assert.That(Directory.Exists(Path.Combine(_right, "Photos")), Is.False);
+        }
+
+        [Test]
+        public void Mirror_RenameInPlace_NeedsAndGetsContentConfirmation()
+        {
+            Write(_left, "old.txt", "same content", T0);
+            Run(SyncMode.Mirror);
+            File.Move(Path.Combine(_left, "old.txt"), Path.Combine(_left, "renamed.txt"));
+
+            Outcome outcome = Run(SyncMode.Mirror, detectMoves: true);
+
+            Assert.That(outcome.Plan.Actions.Single().Type, Is.EqualTo(SyncActionType.MoveOnRight));
+            Assert.That(File.ReadAllText(Path.Combine(_right, "renamed.txt")), Is.EqualTo("same content"));
+            Assert.That(File.Exists(Path.Combine(_right, "old.txt")), Is.False);
+        }
+
+        [Test]
+        public void MoveOfAFileThatChangedMeanwhile_IsSkipped()
+        {
+            Write(_left, "a\\x.doc", "document", T0);
+            Run(SyncMode.Mirror);
+            Directory.CreateDirectory(Path.Combine(_left, "b"));
+            File.Move(Path.Combine(_left, "a", "x.doc"), Path.Combine(_left, "b", "x.doc"));
+
+            Outcome outcome = Run(SyncMode.Mirror, detectMoves: true, afterPlanning: plan =>
+                Write(_right, "a\\x.doc", "someone edited the backup copy", T0.AddHours(4)));
+
+            Assert.That(outcome.Report.Skipped, Is.GreaterThanOrEqualTo(1));
+            Assert.That(File.ReadAllText(Path.Combine(_right, "a", "x.doc")), Is.EqualTo("someone edited the backup copy"));
+        }
+
+        [Test]
+        public void TwoWay_MoveOnTheRight_IsReplayedOnTheLeft_AndHistoryFollows()
+        {
+            Write(_left, "a\\x.doc", "document", T0);
+            Outcome first = Run(SyncMode.TwoWay);
+            SyncSnapshot snapshot = SnapshotBuilder.Build(null, first.Diffs, first.Report);
+
+            Directory.CreateDirectory(Path.Combine(_right, "b"));
+            File.Move(Path.Combine(_right, "a", "x.doc"), Path.Combine(_right, "b", "x.doc"));
+
+            Outcome second = Run(SyncMode.TwoWay, snapshot, detectMoves: true);
+
+            Assert.That(File.ReadAllText(Path.Combine(_left, "b", "x.doc")), Is.EqualTo("document"));
+            Assert.That(File.Exists(Path.Combine(_left, "a", "x.doc")), Is.False);
+            Assert.That(second.Report.BytesCopied, Is.EqualTo(0));
+
+            SyncSnapshot after = SnapshotBuilder.Build(snapshot, second.Diffs, second.Report);
+            Assert.That(after.Entries.ContainsKey("b\\x.doc"), Is.True);
+            Assert.That(after.Entries.ContainsKey("a\\x.doc"), Is.False);
+
+            // With the updated history the next run finds nothing to do.
+            Outcome third = Run(SyncMode.TwoWay, after, detectMoves: true);
+            Assert.That(third.Plan.Actions, Is.Empty);
+        }
+
+        [Test]
+        public void Update_UsesHistory_FileRemovedFromBackupIsNotRestored_ButEditsAreCopied()
+        {
+            Write(_left, "a.txt", "v1", T0);
+            Write(_left, "b.txt", "keep", T0);
+            Outcome first = Run(SyncMode.Update);
+            SyncSnapshot snapshot = SnapshotBuilder.Build(null, first.Diffs, first.Report);
+
+            File.Delete(Path.Combine(_right, "a.txt"));
+            Write(_left, "b.txt", "edited content", T0.AddHours(2));
+
+            Run(SyncMode.Update, snapshot);
+
+            Assert.That(File.Exists(Path.Combine(_right, "a.txt")), Is.False, "deleted from the backup on purpose");
+            Assert.That(File.ReadAllText(Path.Combine(_right, "b.txt")), Is.EqualTo("edited content"));
+        }
+
+        [Test]
+        public void Update_DeletionOnTheLeft_IsNotPropagated()
+        {
+            Write(_left, "a.txt", "v1", T0);
+            Outcome first = Run(SyncMode.Update);
+            SyncSnapshot snapshot = SnapshotBuilder.Build(null, first.Diffs, first.Report);
+
+            File.Delete(Path.Combine(_left, "a.txt"));
+            Run(SyncMode.Update, snapshot);
+
+            Assert.That(File.Exists(Path.Combine(_right, "a.txt")), Is.True);
+        }
+
+        [Test]
+        public void ParallelCopies_CopyEverything_Correctly()
+        {
+            for (int i = 0; i < 40; i++)
+                Write(_left, "f" + i + ".txt", new string((char)('a' + i % 26), 1000 + i * 37), T0.AddMinutes(i));
+
+            Outcome outcome = Run(SyncMode.Mirror, parallelCopies: 4);
+
+            Assert.That(outcome.Report.Succeeded, Is.EqualTo(40));
+            Assert.That(outcome.Report.Failed, Is.EqualTo(0));
+            for (int i = 0; i < 40; i++)
+            {
+                string target = Path.Combine(_right, "f" + i + ".txt");
+                Assert.That(File.ReadAllText(target), Is.EqualTo(new string((char)('a' + i % 26), 1000 + i * 37)));
+            }
+            Assert.That(Directory.GetFiles(_right, "*.sync2tmp"), Is.Empty);
+        }
+
+        [Test]
+        public void ParallelCopies_StillBackUpReplacedFiles()
+        {
+            for (int i = 0; i < 12; i++)
+            {
+                Write(_left, "f" + i + ".txt", "new version " + i, T0.AddHours(2));
+                Write(_right, "f" + i + ".txt", "old " + i, T0);
+            }
+
+            Outcome outcome = Run(SyncMode.Mirror, parallelCopies: 4);
+
+            Assert.That(outcome.Report.Succeeded, Is.EqualTo(12));
+            Assert.That(Directory.GetFiles(Path.Combine(_backup, "Overwritten"), "f*.txt").Length, Is.EqualTo(12));
+        }
+
+        [Test]
+        public void RecycleBin_RemovesTheFile_InsteadOfBackingUp()
+        {
+            Assume.That(RecycleBin.IsAvailableFor(_right), "The test folder is not on a fixed local drive");
+            Write(_right, "gone.txt", "bye", T0);
+
+            Outcome outcome = Run(SyncMode.Mirror, useBackup: false, useRecycleBin: true);
+
+            Assert.That(outcome.Report.Failed, Is.EqualTo(0));
+            Assert.That(File.Exists(Path.Combine(_right, "gone.txt")), Is.False);
+            Assert.That(Directory.Exists(_backup), Is.False);
+            Assert.That(outcome.Report.Results.Single().Message, Does.Contain("Recycle Bin"));
+        }
+
+        [Test]
+        public void RecycleBin_IsRefusedUpFront_ForNetworkFolders()
+        {
+            DiffItem item = new DiffItem("x.txt", null, MakeFile("x.txt", 1, T0), DiffType.RightOnly, null);
+            SyncPlan plan = new SyncPlanner(new CompareOptions()).CreatePlan(new[] { item }, SyncMode.Mirror, null);
+
+            ExecutorOptions options = new ExecutorOptions(_left, @"\\no-such-server\share");
+            options.UseRecycleBin = true;
+
+            Assert.Throws<InvalidOperationException>(() =>
+                new SyncExecutor().Execute(plan, options, null, CancellationToken.None));
         }
 
         [Test]

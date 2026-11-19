@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Sync2.Core.Backups;
@@ -13,13 +14,14 @@ using Sync2.Core.Scanning;
 namespace Sync2.Core.Execution
 {
     /// <summary>
-    /// Executes the authorized actions of a <see cref="SyncPlan"/>, sequentially.
+    /// Executes the authorized actions of a <see cref="SyncPlan"/>.
     /// <list type="bullet">
-    /// <item>Order: file deletions, folder creations, file copies, folder deletions (deepest first).</item>
+    /// <item>Order: file deletions, folder creations, moves/renames, file copies, folder deletions (deepest first).
+    /// Only the file-copy phase runs in parallel (<see cref="ExecutorOptions.ParallelCopies"/>); everything else is sequential.</item>
     /// <item>Copies go to a <c>.sync2tmp</c> file next to the target and are renamed into place, so an
     /// interrupted copy never leaves a half-written file under the real name.</item>
-    /// <item>The file being replaced is moved into the backup folder only after the new copy is complete;
-    /// if the final rename fails, the old file is moved back.</item>
+    /// <item>The file being replaced is moved into the backup folder (or the Recycle Bin) only after the new copy is complete;
+    /// if the final rename fails, the old file is moved back from the backup folder.</item>
     /// <item>Per-item failures (locked file, access denied, network error after retries) are recorded and
     /// the run continues. Cancellation returns a report instead of throwing.</item>
     /// </list>
@@ -28,6 +30,7 @@ namespace Sync2.Core.Execution
     {
         private const int CopyBufferSize = 1024 * 1024;
         private const long FreeSpaceMargin = 1024 * 1024;
+        private const int MaxParallelism = 32;
 
         /// <summary>Marks a failure that retrying cannot fix.</summary>
         private sealed class NonRetryableIOException : IOException
@@ -45,10 +48,33 @@ namespace Sync2.Core.Execution
             }
         }
 
-        private sealed class RunState
+        /// <summary>Bytes counted so far for one file copy (so a retry or failure can take them back).</summary>
+        private sealed class CopyCounter
         {
-            public readonly byte[] Buffer = new byte[CopyBufferSize];
+            public long Bytes;
+        }
+
+        private sealed class OrderedActions
+        {
+            public readonly List<SyncAction> Before = new List<SyncAction>();
+            public readonly List<SyncAction> Copies = new List<SyncAction>();
+            public readonly List<SyncAction> After = new List<SyncAction>();
+
+            public List<SyncAction> All()
+            {
+                List<SyncAction> all = new List<SyncAction>(Before.Count + Copies.Count + After.Count);
+                all.AddRange(Before);
+                all.AddRange(Copies);
+                all.AddRange(After);
+                return all;
+            }
+        }
+
+        private sealed class RunState : IDisposable
+        {
+            public readonly ThreadLocal<byte[]> Buffers = new ThreadLocal<byte[]>(() => new byte[CopyBufferSize]);
             public readonly Stopwatch Clock = Stopwatch.StartNew();
+            public readonly object ReportLock = new object();
             public IProgress<ExecutionProgress> Progress;
             public long LastReportMs = -1000;
 
@@ -65,13 +91,22 @@ namespace Sync2.Core.Execution
                 if (Progress == null)
                     return;
 
-                long now = Clock.ElapsedMilliseconds;
-                if (!force && now - LastReportMs < 100)
-                    return;
+                lock (ReportLock)
+                {
+                    long now = Clock.ElapsedMilliseconds;
+                    if (!force && now - LastReportMs < 100)
+                        return;
 
-                LastReportMs = now;
-                Progress.Report(new ExecutionProgress(ActionsDone, ActionsTotal, CurrentPath, BytesDone,
-                                                      BytesTotal, CurrentFileBytes, CurrentFileSize));
+                    LastReportMs = now;
+                    Progress.Report(new ExecutionProgress(Volatile.Read(ref ActionsDone), ActionsTotal, CurrentPath,
+                                                          Interlocked.Read(ref BytesDone), BytesTotal,
+                                                          Interlocked.Read(ref CurrentFileBytes), CurrentFileSize));
+                }
+            }
+
+            public void Dispose()
+            {
+                Buffers.Dispose();
             }
         }
 
@@ -84,6 +119,7 @@ namespace Sync2.Core.Execution
         }
 
         /// <exception cref="InsufficientDiskSpaceException">Raised before any change is made.</exception>
+        /// <exception cref="InvalidOperationException">Recycle Bin requested but not available (before any change).</exception>
         public ExecutionReport Execute(SyncPlan plan, ExecutorOptions options,
                                        IProgress<ExecutionProgress> progress,
                                        CancellationToken cancellationToken)
@@ -92,68 +128,147 @@ namespace Sync2.Core.Execution
             if (options == null) throw new ArgumentNullException(nameof(options));
 
             DateTime started = DateTime.UtcNow;
-            List<SyncAction> ordered = OrderActions(plan);
+            OrderedActions ordered = OrderActions(plan);
+            List<SyncAction> all = ordered.All();
 
-            RunState state = new RunState();
-            state.Progress = progress;
-            state.ActionsTotal = ordered.Count;
-            foreach (SyncAction action in ordered)
-                state.BytesTotal += action.BytesToCopy;
-
-            if (!options.DryRun)
+            using (RunState state = new RunState())
             {
-                if (options.Backup != null)
-                    options.Backup.EnsureRoot();
-                if (options.CheckFreeSpace)
-                    CheckFreeSpace(ordered, options);
-            }
+                state.Progress = progress;
+                state.ActionsTotal = all.Count;
+                foreach (SyncAction action in all)
+                    state.BytesTotal += action.BytesToCopy;
 
-            List<ActionResult> results = new List<ActionResult>(ordered.Count);
-            bool cancelled = false;
-
-            foreach (SyncAction action in ordered)
-            {
-                if (cancellationToken.IsCancellationRequested)
+                if (!options.DryRun)
                 {
-                    cancelled = true;
-                    break;
+                    if (options.Backup != null)
+                        options.Backup.EnsureRoot();
+                    if (options.Backup == null && options.UseRecycleBin)
+                        CheckRecycleBin(all, options);
+                    if (options.CheckFreeSpace)
+                        CheckFreeSpace(all, options);
                 }
+
+                List<ActionResult> results = new List<ActionResult>(all.Count);
+                object logLock = new object();
+
+                bool cancelled = RunSequential(ordered.Before, options, state, cancellationToken, results, logLock);
+                if (!cancelled)
+                    cancelled = RunCopies(ordered.Copies, options, state, cancellationToken, results, logLock);
+                if (!cancelled)
+                    cancelled = RunSequential(ordered.After, options, state, cancellationToken, results, logLock);
+
+                state.Report(true);
+                return new ExecutionReport(started, DateTime.UtcNow, results, all.Count, cancelled, options.DryRun);
+            }
+        }
+
+        // ---- Running the phases --------------------------------------------------------------
+
+        /// <returns>True when the run was cancelled.</returns>
+        private bool RunSequential(List<SyncAction> actions, ExecutorOptions options, RunState state,
+                                   CancellationToken ct, List<ActionResult> results, object logLock)
+        {
+            foreach (SyncAction action in actions)
+            {
+                if (ct.IsCancellationRequested)
+                    return true;
 
                 state.CurrentPath = action.RelativePath;
                 state.Report(false);
 
-                ActionResult result = ExecuteOne(action, options, state, cancellationToken);
+                ActionResult result = ExecuteOne(action, options, state, ct);
                 results.Add(result);
-                state.ActionsDone = results.Count;
-
-                if (options.Log != null)
-                    options.Log(result.ToString());
+                Interlocked.Increment(ref state.ActionsDone);
+                LogResult(options, result, logLock);
 
                 if (result.Status == ActionStatus.Cancelled)
+                    return true;
+            }
+            return false;
+        }
+
+        private bool RunCopies(List<SyncAction> copies, ExecutorOptions options, RunState state,
+                               CancellationToken ct, List<ActionResult> results, object logLock)
+        {
+            int degree = Math.Min(Math.Max(1, options.ParallelCopies), MaxParallelism);
+            if (degree == 1 || copies.Count < 2)
+                return RunSequential(copies, options, state, ct, results, logLock);
+
+            ActionResult[] slots = new ActionResult[copies.Count];
+            int cancelledFlag = 0;
+
+            ParallelOptions parallelOptions = new ParallelOptions();
+            parallelOptions.MaxDegreeOfParallelism = degree;
+
+            try
+            {
+                Parallel.For(0, copies.Count, parallelOptions, (index, loopState) =>
                 {
-                    cancelled = true;
-                    break;
-                }
+                    if (ct.IsCancellationRequested)
+                    {
+                        loopState.Stop();
+                        return;
+                    }
+
+                    SyncAction action = copies[index];
+                    state.CurrentPath = action.RelativePath;
+                    state.Report(false);
+
+                    ActionResult result = ExecuteOne(action, options, state, ct);
+                    slots[index] = result;
+                    Interlocked.Increment(ref state.ActionsDone);
+                    LogResult(options, result, logLock);
+
+                    if (result.Status == ActionStatus.Cancelled)
+                    {
+                        Interlocked.Exchange(ref cancelledFlag, 1);
+                        loopState.Stop();
+                    }
+                });
+            }
+            catch (AggregateException ex)
+            {
+                ExceptionDispatchInfo.Capture(ex.Flatten().InnerExceptions[0]).Throw();
             }
 
-            state.Report(true);
-            return new ExecutionReport(started, DateTime.UtcNow, results, ordered.Count, cancelled, options.DryRun);
+            bool anyNotRun = false;
+            foreach (ActionResult slot in slots)
+            {
+                if (slot == null)
+                    anyNotRun = true;
+                else
+                    results.Add(slot);
+            }
+
+            return cancelledFlag == 1 || (anyNotRun && ct.IsCancellationRequested);
+        }
+
+        private static void LogResult(ExecutorOptions options, ActionResult result, object logLock)
+        {
+            if (options.Log == null)
+                return;
+
+            lock (logLock)
+            {
+                options.Log(result.ToString());
+            }
         }
 
         // ---- Ordering and pre-flight ---------------------------------------------------------
 
-        private static List<SyncAction> OrderActions(SyncPlan plan)
+        private static OrderedActions OrderActions(SyncPlan plan)
         {
             List<SyncAction> authorized = plan.Actions
                 .Where(a => a.Authorized && a.Type != SyncActionType.None)
                 .ToList();
 
-            List<SyncAction> ordered = new List<SyncAction>(authorized.Count);
-            ordered.AddRange(authorized.Where(a => a.IsDeletion && !a.IsDirectory));
-            ordered.AddRange(authorized.Where(a => a.IsCopy && a.IsDirectory).OrderBy(a => Depth(a.RelativePath)));
-            ordered.AddRange(authorized.Where(a => a.IsCopy && !a.IsDirectory));
-            ordered.AddRange(authorized.Where(a => a.IsDeletion && a.IsDirectory)
-                                       .OrderByDescending(a => Depth(a.RelativePath)));
+            OrderedActions ordered = new OrderedActions();
+            ordered.Before.AddRange(authorized.Where(a => a.IsDeletion && !a.IsDirectory));
+            ordered.Before.AddRange(authorized.Where(a => a.IsCopy && a.IsDirectory).OrderBy(a => Depth(a.RelativePath)));
+            ordered.Before.AddRange(authorized.Where(a => a.IsMove).OrderBy(a => Depth(a.RelativePath)));
+            ordered.Copies.AddRange(authorized.Where(a => a.IsCopy && !a.IsDirectory));
+            ordered.After.AddRange(authorized.Where(a => a.IsDeletion && a.IsDirectory)
+                                             .OrderByDescending(a => Depth(a.RelativePath)));
             return ordered;
         }
 
@@ -166,6 +281,38 @@ namespace Sync2.Core.Execution
                     depth++;
             }
             return depth;
+        }
+
+        private static void CheckRecycleBin(List<SyncAction> actions, ExecutorOptions options)
+        {
+            bool leftNeeded = false;
+            bool rightNeeded = false;
+
+            foreach (SyncAction action in actions)
+            {
+                FileEntry removed = action.IsDeletion ? action.Source : action.Target;
+                if (removed == null || removed.IsDirectory)
+                    continue;
+
+                if (action.Type == SyncActionType.DeleteLeft || action.Type == SyncActionType.CopyRightToLeft)
+                    leftNeeded = true;
+                else
+                    rightNeeded = true;
+            }
+
+            List<string> roots = new List<string>();
+            if (leftNeeded)
+                roots.AddRange(options.LeftRoots.RootPaths);
+            if (rightNeeded)
+                roots.Add(options.RightRoot);
+
+            foreach (string root in roots)
+            {
+                if (!RecycleBin.IsAvailableFor(root))
+                    throw new InvalidOperationException(
+                        "The Recycle Bin is not available for " + root + " (network or removable drive). " +
+                        "Choose a backup folder or permanent deletion in the profile. Nothing was changed.");
+            }
         }
 
         private static void CheckFreeSpace(List<SyncAction> actions, ExecutorOptions options)
@@ -247,6 +394,10 @@ namespace Sync2.Core.Execution
                     case SyncActionType.DeleteRight:
                         Delete(action, options, result, ct);
                         break;
+                    case SyncActionType.MoveOnLeft:
+                    case SyncActionType.MoveOnRight:
+                        Move(action, options, result, ct);
+                        break;
                 }
                 return result;
             }
@@ -275,14 +426,24 @@ namespace Sync2.Core.Execution
             return code == 32 || code == 33; // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
         }
 
+        private static string LeftFull(ExecutorOptions o, string relativePath)
+        {
+            return o.LeftRoots.Resolve(relativePath);
+        }
+
+        private static string RightFull(ExecutorOptions o, string relativePath)
+        {
+            return Path.Combine(o.RightRoot, relativePath);
+        }
+
         private static string LeftPath(ExecutorOptions o, SyncAction a)
         {
-            return o.LeftRoots.Resolve(a.RelativePath);
+            return LeftFull(o, a.RelativePath);
         }
 
         private static string RightPath(ExecutorOptions o, SyncAction a)
         {
-            return Path.Combine(o.RightRoot, a.RelativePath);
+            return RightFull(o, a.RelativePath);
         }
 
         /// <summary>Returns a reason when disk state no longer matches what the user reviewed, otherwise null.</summary>
@@ -303,6 +464,14 @@ namespace Sync2.Core.Execution
                     return VerifyEntry(leftPath, action.Item.Left, "Item", o);
                 case SyncActionType.DeleteRight:
                     return VerifyEntry(rightPath, action.Item.Right, "Item", o);
+                case SyncActionType.MoveOnRight:
+                    return VerifyEntry(RightFull(o, action.MoveFrom.RelativePath), action.MoveFrom.Right, "Item to move", o)
+                           ?? VerifyEntry(leftPath, action.Item.Left, "Counterpart", o)
+                           ?? VerifyOtherSide(rightPath, null, "Destination", o);
+                case SyncActionType.MoveOnLeft:
+                    return VerifyEntry(LeftFull(o, action.MoveFrom.RelativePath), action.MoveFrom.Left, "Item to move", o)
+                           ?? VerifyEntry(rightPath, action.Item.Right, "Counterpart", o)
+                           ?? VerifyOtherSide(leftPath, null, "Destination", o);
                 default:
                     return null;
             }
@@ -334,6 +503,46 @@ namespace Sync2.Core.Execution
             return null;
         }
 
+        // ---- Move ----------------------------------------------------------------------------
+
+        /// <summary>Renames a file or folder on one side so it matches the other side's layout. No data is copied.</summary>
+        private void Move(SyncAction action, ExecutorOptions o, ActionResult result, CancellationToken ct)
+        {
+            bool onRight = action.Type == SyncActionType.MoveOnRight;
+            string from = onRight ? RightFull(o, action.MoveFrom.RelativePath) : LeftFull(o, action.MoveFrom.RelativePath);
+            string to = onRight ? RightFull(o, action.RelativePath) : LeftFull(o, action.RelativePath);
+            FileEntry moved = action.Source;
+
+            result.Message = "Moved from " + action.MoveFrom.RelativePath;
+            result.TargetSize = moved.Size;
+            result.TargetLastWriteUtc = moved.LastWriteUtc;
+
+            if (o.DryRun)
+            {
+                result.Message = "Dry run: " + result.Message;
+                return;
+            }
+
+            Retry(() =>
+            {
+                string parent = Path.GetDirectoryName(to);
+                if (!string.IsNullOrEmpty(parent))
+                    Directory.CreateDirectory(parent);
+
+                if (moved.IsDirectory)
+                    Directory.Move(from, to);
+                else
+                    File.Move(from, to);
+            }, o, ct);
+
+            if (!moved.IsDirectory)
+            {
+                FileInfo info = new FileInfo(to);
+                result.TargetSize = info.Length;
+                result.TargetLastWriteUtc = info.LastWriteTimeUtc;
+            }
+        }
+
         // ---- Copy ----------------------------------------------------------------------------
 
         private void Copy(SyncAction action, ExecutorOptions o, ActionResult result, RunState st,
@@ -349,7 +558,7 @@ namespace Sync2.Core.Execution
                 result.Message = "Dry run: no changes made";
                 result.TargetSize = source.Size;
                 result.TargetLastWriteUtc = source.LastWriteUtc;
-                st.BytesDone += source.Size;
+                Interlocked.Add(ref st.BytesDone, source.Size);
                 return;
             }
 
@@ -379,14 +588,15 @@ namespace Sync2.Core.Execution
             string tempPath = targetPath + FolderScanner.TempFileExtension;
             bool completed = false;
             bool existingRemoved = false;
+            CopyCounter counter = new CopyCounter();
 
             st.CurrentFileSize = source.Size;
-            st.CurrentFileBytes = 0;
+            Interlocked.Exchange(ref st.CurrentFileBytes, 0);
 
             try
             {
                 Retry(() => Directory.CreateDirectory(Path.GetDirectoryName(targetPath)), o, ct);
-                Retry(() => CopyToTemp(sourcePath, tempPath, source, st, ct), o, ct);
+                Retry(() => CopyToTemp(sourcePath, tempPath, source, st, counter, ct), o, ct);
 
                 if (existing != null)
                 {
@@ -401,7 +611,8 @@ namespace Sync2.Core.Execution
             {
                 if (!completed)
                 {
-                    st.BytesDone -= st.CurrentFileBytes;
+                    Interlocked.Add(ref st.BytesDone, -counter.Bytes);
+                    counter.Bytes = 0;
                     TryDelete(tempPath);
 
                     // Put the old version back if the new one could not be moved into place.
@@ -409,19 +620,20 @@ namespace Sync2.Core.Execution
                         && TryMove(result.BackupPath, targetPath))
                         result.BackupPath = null;
                 }
-                st.CurrentFileBytes = 0;
+                Interlocked.Exchange(ref st.CurrentFileBytes, 0);
             }
 
             FinalizeTarget(source, targetPath, result);
         }
 
         private static void CopyToTemp(string sourcePath, string tempPath, FileEntry source, RunState st,
-                                       CancellationToken ct)
+                                       CopyCounter counter, CancellationToken ct)
         {
             // A retry starts from scratch, so take back what the failed attempt had counted.
-            st.BytesDone -= st.CurrentFileBytes;
-            st.CurrentFileBytes = 0;
+            Interlocked.Add(ref st.BytesDone, -counter.Bytes);
+            counter.Bytes = 0;
 
+            byte[] buffer = st.Buffers.Value;
             long copied = 0;
             using (FileStream input = new FileStream(sourcePath, FileMode.Open, FileAccess.Read,
                                                      FileShare.ReadWrite | FileShare.Delete, CopyBufferSize,
@@ -430,13 +642,14 @@ namespace Sync2.Core.Execution
                                                       FileShare.None, CopyBufferSize, FileOptions.SequentialScan))
             {
                 int read;
-                while ((read = input.Read(st.Buffer, 0, st.Buffer.Length)) > 0)
+                while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
                 {
                     ct.ThrowIfCancellationRequested();
-                    output.Write(st.Buffer, 0, read);
+                    output.Write(buffer, 0, read);
                     copied += read;
-                    st.CurrentFileBytes += read;
-                    st.BytesDone += read;
+                    counter.Bytes += read;
+                    Interlocked.Add(ref st.BytesDone, read);
+                    Interlocked.Exchange(ref st.CurrentFileBytes, counter.Bytes);
                     st.Report(false);
                 }
             }
@@ -447,7 +660,10 @@ namespace Sync2.Core.Execution
             File.SetLastWriteTimeUtc(tempPath, source.LastWriteUtc);
         }
 
-        /// <summary>Moves the file being replaced into the backup (or deletes it when no backup is configured).</summary>
+        /// <summary>
+        /// Moves the file being replaced into the backup folder or the Recycle Bin (or deletes it when neither is
+        /// configured).
+        /// </summary>
         private static void RemoveExisting(FileEntry existing, string targetPath, string relativePath,
                                            ExecutorOptions o, ActionResult result, CancellationToken ct)
         {
@@ -463,14 +679,28 @@ namespace Sync2.Core.Execution
                 return;
             }
 
-            Retry(() =>
+            Retry(() => RemoveFile(targetPath, relativePath, BackupKind.Overwritten, o, result), o, ct);
+        }
+
+        /// <summary>Backup folder, Recycle Bin or permanent deletion, as configured.</summary>
+        private static void RemoveFile(string path, string relativePath, BackupKind kind, ExecutorOptions o,
+                                       ActionResult result)
+        {
+            ClearReadOnly(path);
+
+            if (o.Backup != null)
             {
-                ClearReadOnly(targetPath);
-                if (o.Backup != null)
-                    result.BackupPath = o.Backup.BackupFile(targetPath, relativePath, BackupKind.Overwritten);
-                else
-                    File.Delete(targetPath);
-            }, o, ct);
+                result.BackupPath = o.Backup.BackupFile(path, relativePath, kind);
+            }
+            else if (o.UseRecycleBin)
+            {
+                RecycleBin.Delete(path);
+                result.Message = "Moved to the Recycle Bin";
+            }
+            else
+            {
+                File.Delete(path);
+            }
         }
 
         private static void FinalizeTarget(FileEntry source, string targetPath, ActionResult result)
@@ -524,14 +754,7 @@ namespace Sync2.Core.Execution
                 return;
             }
 
-            Retry(() =>
-            {
-                ClearReadOnly(path);
-                if (o.Backup != null)
-                    result.BackupPath = o.Backup.BackupFile(path, action.RelativePath, BackupKind.Deleted);
-                else
-                    File.Delete(path);
-            }, o, ct);
+            Retry(() => RemoveFile(path, action.RelativePath, BackupKind.Deleted, o, result), o, ct);
         }
 
         // ---- Helpers -------------------------------------------------------------------------

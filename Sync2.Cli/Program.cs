@@ -201,9 +201,9 @@ namespace Sync2.Cli
                     int differences = session.Diffs.Count(d => d.Type != DiffType.Equal);
                     Info(options, string.Format(
                         "{0:N0} items, {1:N0} differences. Planned: copy to right {2:N0}, copy to left {3:N0}, " +
-                        "delete left {4:N0}, delete right {5:N0}; unresolved conflicts {6:N0}.",
+                        "delete left {4:N0}, delete right {5:N0}, moves {6:N0}; unresolved conflicts {7:N0}.",
                         session.Diffs.Count, differences, summary.CopyToRight, summary.CopyToLeft,
-                        summary.DeleteLeft, summary.DeleteRight, summary.UnresolvedConflicts));
+                        summary.DeleteLeft, summary.DeleteRight, summary.Moves, summary.UnresolvedConflicts));
 
                     bool needsAttention = summary.UnresolvedConflicts > 0 || session.ScanErrors.Count > 0;
                     if (options.Command == CliCommand.Compare)

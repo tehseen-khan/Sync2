@@ -14,6 +14,9 @@ namespace Sync2.Core.Models
         /// <summary>Total bytes that will be copied (both directions).</summary>
         public long BytesToCopy { get; internal set; }
 
+        /// <summary>Authorized moves/renames (no data is copied).</summary>
+        public int Moves { get; internal set; }
+
         /// <summary>Authorized copies that replace an existing file or folder on the destination.</summary>
         public int Overwrites { get; internal set; }
 
@@ -28,11 +31,23 @@ namespace Sync2.Core.Models
     public sealed class SyncPlan
     {
         public SyncPlan(SyncMode mode, IReadOnlyList<SyncAction> actions)
+            : this(mode, actions, null)
+        {
+        }
+
+        public SyncPlan(SyncMode mode, IReadOnlyList<SyncAction> actions, ISet<string> mergedPaths)
         {
             if (actions == null) throw new ArgumentNullException(nameof(actions));
             Mode = mode;
             Actions = actions;
+            MergedPaths = mergedPaths ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
+
+        /// <summary>
+        /// Relative paths of comparison items that are covered by a move action (the old path and, for a folder move,
+        /// everything inside the folder). They have no action of their own and should not be listed separately.
+        /// </summary>
+        public ISet<string> MergedPaths { get; }
 
         public SyncMode Mode { get; }
 
@@ -62,6 +77,10 @@ namespace Sync2.Core.Models
                         summary.BytesToCopy += action.BytesToCopy;
                         if (action.OverwritesTarget)
                             summary.Overwrites++;
+                        break;
+                    case SyncActionType.MoveOnLeft:
+                    case SyncActionType.MoveOnRight:
+                        summary.Moves++;
                         break;
                     case SyncActionType.DeleteLeft:
                         summary.DeleteLeft++;

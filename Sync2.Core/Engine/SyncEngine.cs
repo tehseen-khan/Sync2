@@ -85,11 +85,14 @@ namespace Sync2.Core.Engine
         {
             if (profile == null) throw new ArgumentNullException(nameof(profile));
 
-            IList<string> problems = profile.Validate();
+            // Macros, environment variables and [VolumeLabel] paths are resolved once, so the whole session
+            // (compare now, execute later) works with the same concrete folders.
+            SyncProfile snapshotOfProfile = profile.ResolvePaths(DateTime.Now);
+
+            IList<string> problems = snapshotOfProfile.Validate();
             if (problems.Count > 0)
                 throw new InvalidOperationException(string.Join(Environment.NewLine, problems));
 
-            SyncProfile snapshotOfProfile = profile.Clone();
             CompareOptions compareOptions = snapshotOfProfile.CreateCompareOptions();
             FolderScanner scanner = new FolderScanner(snapshotOfProfile.CreateScanOptions());
 
@@ -140,7 +143,15 @@ namespace Sync2.Core.Engine
                     cancellationToken).ConfigureAwait(false);
 
                 SyncSnapshot snapshot = await Task.Run(() => _stateStore.Load(snapshotOfProfile.Id)).ConfigureAwait(false);
-                SyncPlan plan = new SyncPlanner(compareOptions).CreatePlan(diffs, snapshotOfProfile.Mode, snapshot);
+                MoveDetectionOptions moves = null;
+                if (snapshotOfProfile.DetectMoves)
+                {
+                    moves = new MoveDetectionOptions();
+                    moves.Enabled = true;
+                    moves.ContentVerifier = (leftPath, rightPath) => SameContent(leftScan, rightScan, leftPath, rightPath, cancellationToken);
+                }
+
+                SyncPlan plan = new SyncPlanner(compareOptions).CreatePlan(diffs, snapshotOfProfile.Mode, snapshot, moves);
 
                 List<string> scanErrors = new List<string>(leftScan.Errors);
                 scanErrors.AddRange(rightScan.Errors);
@@ -168,6 +179,8 @@ namespace Sync2.Core.Engine
             options.CompareOptions = session.CompareOptions;
             options.DryRun = dryRun;
             options.Log = log;
+            options.ParallelCopies = profile.ParallelCopies;
+            options.UseRecycleBin = !profile.BackupEnabled && profile.UseRecycleBin;
 
             BackupManager backup = null;
             if (profile.BackupEnabled)
@@ -239,6 +252,25 @@ namespace Sync2.Core.Engine
 
             await Task.WhenAll(leftTask, rightTask).ConfigureAwait(false);
             return new ScanPair(leftTask.Result, rightTask.Result);
+        }
+
+        /// <summary>Byte comparison used to confirm renames and ambiguous moves; unreadable files never match.</summary>
+        private static bool SameContent(ScanResult left, ScanResult right, string leftRelative, string rightRelative,
+                                        CancellationToken cancellationToken)
+        {
+            try
+            {
+                return new StreamContentComparer().AreEqual(left.Roots.Resolve(leftRelative), right.Roots.Resolve(rightRelative),
+                                                            cancellationToken);
+            }
+            catch (IOException)
+            {
+                return false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return false;
+            }
         }
 
         private static bool DestinationParentExists(string destination)

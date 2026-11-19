@@ -14,6 +14,7 @@ namespace Sync2.Core.Profiles
     /// Everything needed to run one folder pair, or one multi-source backup: paths, mode, comparison, filters and
     /// backup settings. With <see cref="LeftSources"/> filled, the left side consists of several source folders that
     /// are mirrored into one sub-folder each below <see cref="RightPath"/> (the destination).
+    /// Folder paths may contain macros, environment variables and a volume label (see <see cref="PathMacros"/>).
     /// </summary>
     public sealed class SyncProfile
     {
@@ -29,9 +30,12 @@ namespace Sync2.Core.Profiles
             TimeToleranceSeconds = 2;
             IgnoreOneHourShift = true;
             SkipReparsePoints = true;
+            DetectMoves = true;
+            ParallelCopies = 1;
             IncludePatterns = string.Empty;
             ExcludePatterns = string.Empty;
             BackupEnabled = true;
+            UseRecycleBin = false;
             BackupRoot = string.Empty;
             LeftUser = string.Empty;
             LeftPasswordProtected = string.Empty;
@@ -61,12 +65,23 @@ namespace Sync2.Core.Profiles
         public bool IgnoreOneHourShift { get; set; }
         public bool SkipReparsePoints { get; set; }
 
+        /// <summary>Detect files and folders that were moved or renamed and replay the move instead of copy + delete.</summary>
+        public bool DetectMoves { get; set; }
+
+        /// <summary>Number of files copied at the same time (1-16). More helps on network shares with high latency.</summary>
+        public int ParallelCopies { get; set; }
+
         /// <summary>Glob patterns separated by ';' or new lines. Empty = all files.</summary>
         public string IncludePatterns { get; set; }
 
         public string ExcludePatterns { get; set; }
 
+        /// <summary>Move replaced/deleted files to <see cref="BackupRoot"/> (otherwise see <see cref="UseRecycleBin"/>).</summary>
         public bool BackupEnabled { get; set; }
+
+        /// <summary>When no backup folder is used: send replaced/deleted files to the Recycle Bin instead of deleting them.</summary>
+        public bool UseRecycleBin { get; set; }
+
         public string BackupRoot { get; set; }
 
         /// <summary>Optional login for network shares on the left side (DOMAIN\user). Used for UNC paths only.</summary>
@@ -89,7 +104,7 @@ namespace Sync2.Core.Profiles
             get { return LeftSources != null && LeftSources.Count > 0; }
         }
 
-        /// <summary>The configured left folder(s), whichever kind of profile this is.</summary>
+        /// <summary>The configured left folder(s) as typed, whichever kind of profile this is.</summary>
         public IList<string> LeftFolderPaths()
         {
             if (IsMultiSource)
@@ -109,6 +124,22 @@ namespace Sync2.Core.Profiles
         {
             SyncProfile copy = (SyncProfile)MemberwiseClone();
             copy.LeftSources = (LeftSources ?? new List<SourceFolder>()).Select(s => s.Clone()).ToList();
+            return copy;
+        }
+
+        /// <summary>
+        /// A copy with all folder paths resolved: date/time macros, environment variables and [VolumeLabel] prefixes.
+        /// Runs resolve once per session so compare and execute use the same concrete folders.
+        /// </summary>
+        /// <exception cref="DirectoryNotFoundException">A volume label is not connected.</exception>
+        public SyncProfile ResolvePaths(DateTime now)
+        {
+            SyncProfile copy = Clone();
+            copy.LeftPath = PathMacros.Resolve(copy.LeftPath, now);
+            copy.RightPath = PathMacros.Resolve(copy.RightPath, now);
+            copy.BackupRoot = PathMacros.Resolve(copy.BackupRoot, now);
+            foreach (SourceFolder source in copy.LeftSources)
+                source.FolderPath = PathMacros.Resolve(source.FolderPath, now);
             return copy;
         }
 
@@ -173,6 +204,8 @@ namespace Sync2.Core.Profiles
                 errors.Add("The profile needs a name.");
             if (TimeToleranceSeconds < 0 || TimeToleranceSeconds > 3600)
                 errors.Add("Time tolerance must be between 0 and 3600 seconds.");
+            if (ParallelCopies < 1 || ParallelCopies > 16)
+                errors.Add("Parallel file copies must be between 1 and 16.");
             if (BackupMaxVersions < 0 || BackupMaxAgeDays < 0)
                 errors.Add("Backup retention limits cannot be negative.");
 
@@ -181,8 +214,8 @@ namespace Sync2.Core.Profiles
             else
                 ValidateFolderPair(errors);
 
-            ValidateLogin("left", LeftFolderPaths(), LeftUser, LeftPasswordProtected, errors);
-            ValidateLogin("right", new List<string> { RightPath }, RightUser, RightPasswordProtected, errors);
+            ValidateLogin("left", LeftFolderPaths().Select(Expand).ToList(), LeftUser, LeftPasswordProtected, errors);
+            ValidateLogin("right", new List<string> { Expand(RightPath) }, RightUser, RightPasswordProtected, errors);
 
             if (BackupEnabled)
             {
@@ -191,8 +224,23 @@ namespace Sync2.Core.Profiles
                 else
                     ValidateBackupRoot(errors);
             }
+            else if (UseRecycleBin)
+            {
+                foreach (string path in LeftFolderPaths().Concat(new[] { RightPath }))
+                {
+                    if (NetworkConnection.IsUncPath(Expand(path)))
+                        errors.Add("The Recycle Bin is not available for network folders (" + path
+                                   + "); choose a backup folder or permanent deletion.");
+                }
+            }
 
             return errors;
+        }
+
+        /// <summary>Macros and environment variables expanded for validation; volume labels stay as typed.</summary>
+        private static string Expand(string path)
+        {
+            return PathMacros.ExpandText(path, DateTime.Now);
         }
 
         private void ValidateFolderPair(List<string> errors)
@@ -204,7 +252,7 @@ namespace Sync2.Core.Profiles
 
             if (!string.IsNullOrWhiteSpace(LeftPath) && !string.IsNullOrWhiteSpace(RightPath))
             {
-                string problem = CheckNotNested(LeftPath, RightPath);
+                string problem = CheckNotNested(Expand(LeftPath), Expand(RightPath));
                 if (problem != null)
                     errors.Add(problem);
             }
@@ -234,19 +282,25 @@ namespace Sync2.Core.Profiles
             {
                 for (int j = i + 1; j < usable.Count; j++)
                 {
-                    string problem = CheckNotNested(usable[i].FolderPath, usable[j].FolderPath);
+                    string problem = CheckNotNested(Expand(usable[i].FolderPath), Expand(usable[j].FolderPath));
                     if (problem != null)
                         errors.Add("Source folders overlap: " + usable[i].FolderPath + " and " + usable[j].FolderPath);
                 }
 
-                if (!string.IsNullOrWhiteSpace(RightPath) && CheckNotNested(usable[i].FolderPath, RightPath) != null)
+                if (!string.IsNullOrWhiteSpace(RightPath) && CheckNotNested(Expand(usable[i].FolderPath), Expand(RightPath)) != null)
                     errors.Add("A source folder and the destination overlap: " + usable[i].FolderPath + " and " + RightPath);
             }
         }
 
-        /// <summary>Returns a message when the folders are equal or one contains the other, otherwise null.</summary>
+        /// <summary>
+        /// Returns a message when the folders are equal or one contains the other, otherwise null. Paths that still
+        /// start with a [VolumeLabel] cannot be compared before the drive is known and are skipped.
+        /// </summary>
         private static string CheckNotNested(string first, string second)
         {
+            if (PathMacros.HasVolumeLabel(first) || PathMacros.HasVolumeLabel(second))
+                return null;
+
             try
             {
                 FolderScanner.ValidateRoots(first, second);
@@ -280,16 +334,20 @@ namespace Sync2.Core.Profiles
 
         private void ValidateBackupRoot(List<string> errors)
         {
+            string backupText = Expand(BackupRoot);
+            if (PathMacros.HasVolumeLabel(backupText))
+                return;
+
             try
             {
-                string backup = Path.GetFullPath(BackupRoot).TrimEnd('\\');
+                string backup = Path.GetFullPath(backupText).TrimEnd('\\');
 
-                List<string> roots = LeftFolderPaths().ToList();
-                roots.Add(RightPath);
+                List<string> roots = LeftFolderPaths().Select(Expand).ToList();
+                roots.Add(Expand(RightPath));
 
                 foreach (string root in roots)
                 {
-                    if (string.IsNullOrWhiteSpace(root))
+                    if (string.IsNullOrWhiteSpace(root) || PathMacros.HasVolumeLabel(root))
                         continue;
 
                     string full = Path.GetFullPath(root).TrimEnd('\\');

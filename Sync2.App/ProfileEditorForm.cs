@@ -37,7 +37,11 @@ namespace Sync2.App
         private readonly CheckBox _skipLinks = new CheckBox();
         private readonly TextBox _include = new TextBox();
         private readonly TextBox _exclude = new TextBox();
-        private readonly CheckBox _backupEnabled = new CheckBox();
+        private readonly RadioButton _backupEnabled = new RadioButton();
+        private readonly RadioButton _recycleBin = new RadioButton();
+        private readonly RadioButton _permanentDelete = new RadioButton();
+        private readonly CheckBox _detectMoves = new CheckBox();
+        private readonly NumericUpDown _parallel = new NumericUpDown();
         private readonly NumericUpDown _maxVersions = new NumericUpDown();
         private readonly NumericUpDown _maxAge = new NumericUpDown();
         private readonly Button _ok = new Button();
@@ -87,6 +91,14 @@ namespace Sync2.App
             _sourcesLabel = AddRow("Source folders (drag folders here)", _sourcesPanel);
             _rightLabel = AddRow("Right folder", CreatePathRow(out _right));
 
+            Label macroHint = new Label();
+            macroHint.Text = "Folder paths may contain %date%, %time%, %year%, %month%, %day%, %weekday%, environment variables " +
+                             "such as %UserProfile%, and [VolumeLabel]\\folder to find a USB drive by its label.";
+            macroHint.AutoSize = true;
+            macroHint.MaximumSize = new Size(480, 0);
+            macroHint.ForeColor = SystemColors.GrayText;
+            AddRow(string.Empty, macroHint);
+
             _leftUser.Dock = DockStyle.Fill;
             AddRow("Left login (network share, optional)", _leftUser);
             _leftPassword.Dock = DockStyle.Fill;
@@ -126,15 +138,36 @@ namespace Sync2.App
             _skipLinks.AutoSize = true;
             AddRow(string.Empty, _skipLinks);
 
+            _detectMoves.Text = "Detect moved and renamed files/folders (replay the move instead of copy + delete)";
+            _detectMoves.AutoSize = true;
+            AddRow(string.Empty, _detectMoves);
+
+            _parallel.Minimum = 1;
+            _parallel.Maximum = 16;
+            AddRow("Parallel file copies (1 = one at a time)", _parallel);
+
             ConfigureMultiline(_include);
             AddRow("Include only (e.g. *.xlsx; docs\\)", _include);
             ConfigureMultiline(_exclude);
             AddRow("Exclude (e.g. *.tmp; ~$*; obj\\)", _exclude);
 
-            _backupEnabled.Text = "Back up overwritten and deleted files (otherwise they are removed permanently)";
+            // Where replaced and deleted files go. The three radio buttons share one parent, so they exclude each other.
+            _backupEnabled.Text = "Move them to the backup folder below (versions are kept)";
             _backupEnabled.AutoSize = true;
             _backupEnabled.CheckedChanged += (s, e) => UpdateBackupControls();
-            AddRow(string.Empty, _backupEnabled);
+            _recycleBin.Text = "Move them to the Recycle Bin (fixed local drives only, not network shares)";
+            _recycleBin.AutoSize = true;
+            _permanentDelete.Text = "Delete them permanently (no undo)";
+            _permanentDelete.AutoSize = true;
+
+            FlowLayoutPanel deletionChoices = new FlowLayoutPanel();
+            deletionChoices.FlowDirection = FlowDirection.TopDown;
+            deletionChoices.WrapContents = false;
+            deletionChoices.AutoSize = true;
+            deletionChoices.Controls.Add(_backupEnabled);
+            deletionChoices.Controls.Add(_recycleBin);
+            deletionChoices.Controls.Add(_permanentDelete);
+            AddRow("Replaced and deleted files", deletionChoices);
 
             AddRow("Backup folder", CreatePathRow(out _backupRoot));
 
@@ -368,6 +401,10 @@ namespace Sync2.App
             _include.Text = p.IncludePatterns;
             _exclude.Text = p.ExcludePatterns;
             _backupEnabled.Checked = p.BackupEnabled;
+            _recycleBin.Checked = !p.BackupEnabled && p.UseRecycleBin;
+            _permanentDelete.Checked = !p.BackupEnabled && !p.UseRecycleBin;
+            _detectMoves.Checked = p.DetectMoves;
+            _parallel.Value = Math.Max(_parallel.Minimum, Math.Min(_parallel.Maximum, p.ParallelCopies));
             _backupRoot.Text = p.BackupRoot;
             _maxVersions.Value = Math.Max(_maxVersions.Minimum, Math.Min(_maxVersions.Maximum, p.BackupMaxVersions));
             _maxAge.Value = Math.Max(_maxAge.Minimum, Math.Min(_maxAge.Maximum, p.BackupMaxAgeDays));
@@ -414,6 +451,9 @@ namespace Sync2.App
             p.IncludePatterns = _include.Text.Trim();
             p.ExcludePatterns = _exclude.Text.Trim();
             p.BackupEnabled = _backupEnabled.Checked;
+            p.UseRecycleBin = _recycleBin.Checked;
+            p.DetectMoves = _detectMoves.Checked;
+            p.ParallelCopies = (int)_parallel.Value;
             p.BackupRoot = _backupRoot.Text.Trim();
             p.BackupMaxVersions = (int)_maxVersions.Value;
             p.BackupMaxAgeDays = (int)_maxAge.Value;

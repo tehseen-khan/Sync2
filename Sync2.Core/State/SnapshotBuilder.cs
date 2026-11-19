@@ -63,6 +63,10 @@ namespace Sync2.Core.State
                             item.TargetSize, item.TargetLastWriteUtc,
                             action.Source.Size, action.Source.LastWriteUtc);
                         break;
+                    case SyncActionType.MoveOnLeft:
+                    case SyncActionType.MoveOnRight:
+                        ApplyMove(result, action);
+                        break;
                     case SyncActionType.DeleteLeft:
                     case SyncActionType.DeleteRight:
                         result.Entries.Remove(action.RelativePath);
@@ -71,6 +75,26 @@ namespace Sync2.Core.State
             }
 
             return result;
+        }
+
+        /// <summary>A successful move: the old paths disappear from the history and the new paths appear on both sides.</summary>
+        private static void ApplyMove(SyncSnapshot snapshot, SyncAction action)
+        {
+            RecordMove(snapshot, action.MoveFrom, action.Item, action.Type);
+            foreach (MovedPair pair in action.MoveMembers)
+                RecordMove(snapshot, pair.From, pair.To, action.Type);
+        }
+
+        private static void RecordMove(SyncSnapshot snapshot, DiffItem from, DiffItem to, SyncActionType type)
+        {
+            snapshot.Entries.Remove(from.RelativePath);
+
+            // MoveOnRight: the new path was found on the left, the old path (now renamed) was on the right.
+            FileEntry left = type == SyncActionType.MoveOnRight ? to.Left : from.Left;
+            FileEntry right = type == SyncActionType.MoveOnRight ? from.Right : to.Right;
+
+            snapshot.Entries[to.RelativePath] = new SnapshotEntry(
+                left.IsDirectory, left.Size, left.LastWriteUtc, right.Size, right.LastWriteUtc);
         }
     }
 }
