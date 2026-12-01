@@ -1,6 +1,6 @@
 # Sync2
 
-Folder synchronization for Windows in the spirit of FreeFileSync: compare two folders (local or network), review the
+Folder synchronization for Windows: compare two folders (local or network), review the
 differences, authorize what should happen, and keep backups of everything that gets overwritten or deleted.
 
 Targets .NET Framework 4.8 (C# 7.3). Solution `Sync2.sln` contains:
